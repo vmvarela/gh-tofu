@@ -184,10 +184,10 @@ index 000000000..6dabb3daf
 +}
 diff --git a/internal/command/oras_purge.go b/internal/command/oras_purge.go
 new file mode 100644
-index 000000000..d01ba2744
+index 000000000..2f697ec7f
 --- /dev/null
 +++ b/internal/command/oras_purge.go
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,145 @@
 +// Copyright (c) The OpenTofu Authors
 +// SPDX-License-Identifier: MPL-2.0
 +
@@ -195,6 +195,8 @@ index 000000000..d01ba2744
 +
 +import (
 +	"context"
++	"errors"
++	"fmt"
 +	"strings"
 +
 +	backendLocal "github.com/opentofu/opentofu/internal/backend/local"
@@ -273,19 +275,37 @@ index 000000000..d01ba2744
 +		return 1
 +	}
 +
-+	report, err := purger.Purge(ctx, orasstate.PurgeOptions{Apply: args.Apply})
-+	if err != nil {
-+		diags = diags.Append(tfdiags.Sourceless(
-+			tfdiags.Error,
-+			"Failed to purge package versions",
-+			err.Error(),
-+		))
-+		c.View.Diagnostics(diags)
-+		return 1
++	return c.runPurge(ctx, purger, args.Apply, diags)
++}
++
++// runPurge reports confirmed deletions even when purge fails after deleting.
++func (c OrasPurgeCommand) runPurge(ctx context.Context, purger orasPurgeBackend, apply bool, diags tfdiags.Diagnostics) int {
++	report, err := purger.Purge(ctx, orasstate.PurgeOptions{Apply: apply})
++	if err == nil {
++		views.NewOras(c.View).PurgeReport(report, apply)
++		return 0
 +	}
 +
-+	views.NewOras(c.View).PurgeReport(report, args.Apply)
-+	return 0
++	summary := "Failed to purge package versions"
++	var verificationErr *orasstate.PurgeVerificationError
++	if errors.As(err, &verificationErr) {
++		if verificationErr.Incomplete {
++			summary = "Purge verification incomplete"
++		} else {
++			summary = "Purge verification failed"
++		}
++	}
++
++	detail := err.Error()
++	// Only confirmed deletions are counted; an unconfirmed DELETE may still
++	// have succeeded.
++	if len(report.Deleted) > 0 {
++		detail = fmt.Sprintf("Confirmed deletions: %d.\n\n%s", len(report.Deleted), detail)
++	}
++
++	diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, summary, detail))
++	c.View.Diagnostics(diags)
++	return 1
 +}
 +
 +func (c *OrasPurgeCommand) Help() string {
@@ -312,6 +332,180 @@ index 000000000..d01ba2744
 +
 +func (c *OrasPurgeCommand) Synopsis() string {
 +	return "Delete unused package versions from the configured GHCR repository"
++}
+diff --git a/internal/command/oras_purge_test.go b/internal/command/oras_purge_test.go
+new file mode 100644
+index 000000000..09cc9a85f
+--- /dev/null
++++ b/internal/command/oras_purge_test.go
+@@ -0,0 +1,168 @@
++// Copyright (c) The OpenTofu Authors
++// SPDX-License-Identifier: MPL-2.0
++
++package command
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++
++	orasstate "github.com/vmvarela/oras-state"
++)
++
++type fakeOrasPurgeBackend struct {
++	report orasstate.PurgeReport
++	err    error
++	apply  bool
++}
++
++func (f *fakeOrasPurgeBackend) Purge(_ context.Context, opts orasstate.PurgeOptions) (orasstate.PurgeReport, error) {
++	f.apply = opts.Apply
++	return f.report, f.err
++}
++
++func purgeCandidate(id int64) orasstate.PurgeCandidate {
++	return orasstate.PurgeCandidate{
++		VersionID: id,
++		Digest:    fmt.Sprintf("sha256:%d", id),
++		Reason:    "unreferenced",
++	}
++}
++
++func TestOrasPurgeRun(t *testing.T) {
++	tests := map[string]struct {
++		report         orasstate.PurgeReport
++		err            error
++		apply          bool
++		wantCode       int
++		wantStdout     []string
++		wantStderr     []string
++		unwantedStderr []string
++	}{
++		"verification timeout after deleting": {
++			report: orasstate.PurgeReport{
++				Candidates: []orasstate.PurgeCandidate{purgeCandidate(1), purgeCandidate(2), purgeCandidate(3)},
++				Deleted:    []orasstate.PurgeCandidate{purgeCandidate(1), purgeCandidate(2)},
++				KeptTagged: 1,
++			},
++			err: fmt.Errorf("verification: %w", &orasstate.PurgeVerificationError{
++				Tag:        "state-prod",
++				Incomplete: true,
++				Err:        context.DeadlineExceeded,
++			}),
++			apply:          true,
++			wantCode:       1,
++			wantStderr:     []string{"Confirmed deletions: 2.", "Purge verification incomplete", "state-prod", "context deadline exceeded"},
++			unwantedStderr: []string{"unreadable", "tagged versions kept"},
++		},
++		"failure before deleting": {
++			report: orasstate.PurgeReport{
++				Candidates: []orasstate.PurgeCandidate{purgeCandidate(1), purgeCandidate(2)},
++				KeptTagged: 2,
++			},
++			err:            fmt.Errorf("reading tags: %w", context.DeadlineExceeded),
++			apply:          true,
++			wantCode:       1,
++			wantStderr:     []string{"Failed to purge package versions", "reading tags", "context deadline exceeded"},
++			unwantedStderr: []string{"Confirmed deletions", "verification"},
++		},
++		"failure during deletion": {
++			report: orasstate.PurgeReport{
++				Deleted:    []orasstate.PurgeCandidate{purgeCandidate(1)},
++				KeptTagged: 2,
++			},
++			err:        errors.New("delete version 2: unexpected status 500"),
++			apply:      true,
++			wantCode:   1,
++			wantStderr: []string{"Confirmed deletions: 1.", "Failed to purge package versions", "delete version 2"},
++		},
++		"verification failed without timeout": {
++			report: orasstate.PurgeReport{
++				Deleted:    []orasstate.PurgeCandidate{purgeCandidate(1)},
++				KeptTagged: 1,
++			},
++			err: &orasstate.PurgeVerificationError{
++				Tag:        "stver-2",
++				Incomplete: false,
++				Err:        errors.New("manifest is unreadable"),
++			},
++			apply:          true,
++			wantCode:       1,
++			wantStderr:     []string{"Confirmed deletions: 1.", "Purge verification failed", "stver-2", "unreadable"},
++			unwantedStderr: []string{"verification incomplete"},
++		},
++		"verification incomplete while listing tags": {
++			report: orasstate.PurgeReport{KeptTagged: 1},
++			err: &orasstate.PurgeVerificationError{
++				Incomplete: true,
++				Err:        context.DeadlineExceeded,
++			},
++			apply:          true,
++			wantCode:       1,
++			wantStderr:     []string{"Purge verification incomplete", "listing surviving tags", "context deadline exceeded"},
++			unwantedStderr: []string{"Confirmed deletions", `tag ""`},
++		},
++		"successful apply": {
++			report: orasstate.PurgeReport{
++				Candidates: []orasstate.PurgeCandidate{purgeCandidate(1)},
++				Deleted:    []orasstate.PurgeCandidate{purgeCandidate(1)},
++				KeptTagged: 2,
++			},
++			apply:      true,
++			wantCode:   0,
++			wantStdout: []string{"deleted version 1", "1 deleted, 2 tagged versions kept."},
++		},
++		"successful dry run": {
++			report: orasstate.PurgeReport{
++				Candidates: []orasstate.PurgeCandidate{purgeCandidate(1)},
++				KeptTagged: 2,
++			},
++			wantCode:   0,
++			wantStdout: []string{"Dry run", "version 1", "1 candidates, 2 tagged versions kept."},
++		},
++	}
++
++	for name, tc := range tests {
++		t.Run(name, func(t *testing.T) {
++			view, done := testView(t)
++			backend := &fakeOrasPurgeBackend{report: tc.report, err: tc.err}
++			cmd := OrasPurgeCommand{Meta: Meta{View: view}}
++
++			gotCode := cmd.runPurge(context.Background(), backend, tc.apply, nil)
++			out := done(t)
++
++			if gotCode != tc.wantCode {
++				t.Fatalf("wrong exit code: got %d, want %d\nstdout:\n%s\nstderr:\n%s", gotCode, tc.wantCode, out.Stdout(), out.Stderr())
++			}
++			if backend.apply != tc.apply {
++				t.Fatalf("wrong Apply value: got %t, want %t", backend.apply, tc.apply)
++			}
++
++			stdout := out.Stdout()
++			if tc.wantCode != 0 && stdout != "" {
++				t.Errorf("stdout is not empty on error:\n%s", stdout)
++			}
++			// Diagnostics are wrapped to the terminal width, so compare on
++			// collapsed whitespace.
++			stderr := strings.Join(strings.Fields(out.Stderr()), " ")
++			for _, want := range tc.wantStdout {
++				if !strings.Contains(stdout, want) {
++					t.Errorf("stdout does not contain %q:\n%s", want, stdout)
++				}
++			}
++			for _, want := range tc.wantStderr {
++				if !strings.Contains(stderr, want) {
++					t.Errorf("stderr does not contain %q:\n%s", want, stderr)
++				}
++			}
++			for _, unwanted := range tc.unwantedStderr {
++				if strings.Contains(stderr, unwanted) {
++					t.Errorf("stderr contains %q:\n%s", unwanted, stderr)
++				}
++			}
++		})
++	}
 +}
 diff --git a/internal/command/views/oras.go b/internal/command/views/oras.go
 new file mode 100644
