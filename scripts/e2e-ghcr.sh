@@ -9,7 +9,8 @@
 # GHCR package versions live under /orgs/<owner>/packages/<type>/<name>/versions/<id>.
 # This test never calls that API to delete; cleanup goes through the CLI workspace command.
 # One oras purge dry run also goes through the CLI: it reads package-level metadata
-# and deletes nothing.
+# and deletes nothing. When the package contains a lock tag that dry run is only
+# checked for its refusal, not for its report.
 set -euo pipefail
 
 if [[ "${GH_TOFU_GHCR_E2E:-}" != "1" ]]; then
@@ -436,9 +437,12 @@ if [[ "$PURGE_STATUS" -ne 0 ]]; then
   if ! grep -q "live lock tag" "$WORK/purge-dry-run.log"; then
     fail "oras purge dry run failed for a reason other than a concurrent lock (exit $PURGE_STATUS)."
   fi
-  # Another run of this workflow holds a lock in the shared package. The
-  # refusal is the documented behaviour, so the check passes.
-  echo "Purge dry run refused as expected: another run holds a lock in the shared package."
+  # The package contains a lock tag (live or stale): the library refuses when
+  # any lock tag is not an unlock marker, including a stale lock left by a
+  # hard-killed run (lock_ttl = 0 never expires it). The refusal is the
+  # documented behaviour, so the check passes; the purge report is not checked
+  # in this case.
+  echo "Purge dry run refused as expected: the package contains a lock tag (live or stale); the purge report was not checked."
 elif ! grep -q "Dry run: nothing was deleted" "$WORK/purge-dry-run.log"; then
   fail "oras purge dry run did not print its report banner."
 fi
