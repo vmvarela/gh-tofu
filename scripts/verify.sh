@@ -14,13 +14,17 @@ SRC="$WORK/opentofu"
 git clone --quiet --filter=blob:none https://github.com/opentofu/opentofu.git "$SRC"
 git -C "$SRC" checkout --quiet "$OPENTOFU_COMMIT"
 
-PATCHES=(
-  "$ROOT/patches/backend.patch"
-  "$ROOT/patches/history.patch"
-  "$ROOT/patches/init-assistant.patch"
-  "$ROOT/patches/oras-purge.patch"
-  "$ROOT/patches/workspace-exists.patch"
-)
+PATCHES=()
+while IFS= read -r patch_name || [[ -n "$patch_name" ]]; do
+  if [[ -z "$patch_name" || "$patch_name" == \#* ]]; then
+    continue
+  fi
+  PATCHES+=("$ROOT/patches/$patch_name")
+done <"$ROOT/patches/patches.list"
+if [[ ${#PATCHES[@]} -eq 0 ]]; then
+  echo "ERROR: patches/patches.list lists no patches" >&2
+  exit 1
+fi
 
 for patch in "${PATCHES[@]}"; do
   git -C "$SRC" apply --check "$patch"

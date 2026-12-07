@@ -35,6 +35,9 @@ jobs:
       - name: Verify GHCR E2E workflow contract
         run: python3 scripts/test-e2e-ghcr.py
 
+      - name: Verify the patch list has a single source
+        run: python3 scripts/test-patches-list.py
+
       - name: Verify third-party actions are pinned by SHA
         run: python3 scripts/test-action-pins.py
 
