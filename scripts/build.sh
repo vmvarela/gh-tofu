@@ -5,17 +5,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 source "$ROOT/gh-tofu.env"
 
-PATCHES=()
-while IFS= read -r patch_name || [[ -n "$patch_name" ]]; do
-  if [[ -z "$patch_name" || "$patch_name" == \#* ]]; then
-    continue
-  fi
-  PATCHES+=("$ROOT/patches/$patch_name")
-done <"$ROOT/patches/patches.list"
-if [[ ${#PATCHES[@]} -eq 0 ]]; then
-  echo "ERROR: patches/patches.list lists no patches" >&2
-  exit 1
-fi
+# shellcheck source=scripts/patch-list.sh
+source "$ROOT/scripts/patch-list.sh"
 
 for patch in "${PATCHES[@]}"; do
   if [[ ! -s "$patch" ]]; then
