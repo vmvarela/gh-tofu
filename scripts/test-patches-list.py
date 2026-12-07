@@ -28,6 +28,8 @@ class PatchesList(unittest.TestCase):
                           f'{script} must source scripts/patch-list.sh')
             self.assertNotIn('$patch_name', text,
                              f'{script} must not contain the loader loop')
+            self.assertNotIn('patches/$', text,
+                             f'{script} must not build patch paths itself')
             listed = set(PATCH_FILE.findall(text)) - {'backend.patch'}
             self.assertEqual(listed, set(), f'{script} names patches outside patches.list')
 
