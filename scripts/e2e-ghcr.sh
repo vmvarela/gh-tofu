@@ -435,7 +435,7 @@ PURGE_STATUS=$?
 set -e
 if [[ "$PURGE_STATUS" -ne 0 ]]; then
   if ! grep -q "live lock tag" "$WORK/purge-dry-run.log"; then
-    fail "oras purge dry run failed for a reason other than a concurrent lock (exit $PURGE_STATUS)."
+    fail "oras purge dry run failed without reporting a lock tag in the package (exit $PURGE_STATUS)."
   fi
   # The package contains a lock tag (live or stale): the library refuses when
   # any lock tag is not an unlock marker, including a stale lock left by a

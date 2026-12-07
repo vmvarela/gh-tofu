@@ -482,7 +482,7 @@ class GhcrScriptTests(unittest.TestCase):
             # mode: (script exit, text that must appear, where it must appear)
             'banner': (0, 'All lifecycle checks passed', 'stdout'),
             'lock': (0, 'Purge dry run refused as expected', 'stdout'),
-            'other': (1, 'failed for a reason other than a concurrent lock', 'stderr'),
+            'other': (1, 'failed without reporting a lock tag in the package', 'stderr'),
             'silent': (1, 'did not print its report banner', 'stderr'),
         }
         for mode, (status, needle, stream) in cases.items():
