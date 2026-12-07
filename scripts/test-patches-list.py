@@ -18,10 +18,16 @@ class PatchesList(unittest.TestCase):
         for name in names:
             self.assertTrue((ROOT / 'patches' / name).is_file(), name)
 
-    def test_scripts_load_the_list_instead_of_repeating_it(self):
+    def test_scripts_source_the_shared_loader(self):
+        loader = (ROOT / 'scripts' / 'patch-list.sh').read_text(encoding='utf-8')
+        self.assertIn('"$ROOT/patches/$patch_name"', loader,
+                      'the loader must build patch paths from the list entries')
         for script in SCRIPTS:
             text = (ROOT / 'scripts' / script).read_text(encoding='utf-8')
-            self.assertIn('"$ROOT/patches/$patch_name"', text)
+            self.assertIn('source "$ROOT/scripts/patch-list.sh"', text,
+                          f'{script} must source scripts/patch-list.sh')
+            self.assertNotIn('$patch_name', text,
+                             f'{script} must not contain the loader loop')
             listed = set(PATCH_FILE.findall(text)) - {'backend.patch'}
             self.assertEqual(listed, set(), f'{script} names patches outside patches.list')
 
