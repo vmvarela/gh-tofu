@@ -7,8 +7,9 @@
 # run/attempt workspace is written or removed.
 #
 # GHCR package versions live under /orgs/<owner>/packages/<type>/<name>/versions/<id>.
-# This test never calls that API; cleanup goes through the CLI workspace command.
-# It also runs one oras purge dry run, which reads package-level metadata through the CLI and deletes nothing.
+# This test never calls that API to delete; cleanup goes through the CLI workspace command.
+# One oras purge dry run also goes through the CLI: it reads package-level metadata
+# and deletes nothing.
 set -euo pipefail
 
 if [[ "${GH_TOFU_GHCR_E2E:-}" != "1" ]]; then

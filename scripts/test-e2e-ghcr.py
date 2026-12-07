@@ -95,6 +95,51 @@ esac
 exit 0
 '''
 
+# The whole lifecycle, so the run reaches the purge dry run. The lock holder finishes
+# cleanly once released and records the value it wrote; FAKE_PURGE_MODE selects how
+# the purge dry run answers.
+PURGE_CLI = '''#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_LOG"
+case "$*" in
+  *"workspace list"*) printf '* gh-tofu-e2e-anchor\\n'; exit 0 ;;
+  *"workspace delete"*) exit 0 ;;
+  *"oras purge"*)
+    case "${FAKE_PURGE_MODE:-banner}" in
+      lock) printf 'Error: repository has a live lock tag "stlock-x"; unlock or retire it before purging\\n' >&2; exit 1 ;;
+      other) printf 'Error: unexpected registry failure\\n' >&2; exit 1 ;;
+      silent) exit 0 ;;
+    esac
+    printf 'Dry run: nothing was deleted. 0 candidates, 0 tagged versions kept.\\n'; exit 0 ;;
+  *"history list"*)
+    count="$(cat "$FAKE_STATE_DIR/history" 2>/dev/null || echo 0)"
+    count=$((count + 1))
+    printf '%s\\n' "$count" > "$FAKE_STATE_DIR/history"
+    if [ "$count" -eq 1 ]; then
+      printf '[{"version":1}]\\n'
+    else
+      printf '[{"version":1},{"version":2}]\\n'
+    fi
+    exit 0 ;;
+  *"history show"*) printf '{"outputs":{"value":{"value":"one"}}}\\n'; exit 0 ;;
+  *"output -raw value"*)
+    value="$(cat "$FAKE_STATE_DIR/value" 2>/dev/null || true)"
+    printf '%s\\n' "${value:-two}"
+    exit 0 ;;
+  *"-lock-timeout=0s"*) printf 'Error: state lock is held\\n' >&2; exit 1 ;;
+  *"-detailed-exitcode"*) exit 0 ;;
+  *"-var=value=three"*)
+    : > "$GH_TOFU_E2E_READY"
+    i=0
+    while [ ! -f "$GH_TOFU_E2E_RELEASE" ]; do
+      i=$((i + 1))
+      [ "$i" -gt 1200 ] && exit 1
+      sleep 0.25
+    done
+    printf 'three\\n' > "$FAKE_STATE_DIR/value"
+    exit 0 ;;
+esac
+exit 0
+'''
 SLEEP_SHIM = '''#!/bin/sh
 exit 0
 '''
@@ -367,7 +412,7 @@ class GhcrScriptTests(unittest.TestCase):
     def test_cleanup_never_calls_the_packages_api_or_deletes_package_level_state(self):
         code = self.code_lines()
         for forbidden in ('gh api', 'curl', 'wget', 'packages/', '--method DELETE',
-                          'DELETE '):
+                          'DELETE ', 'purge -apply'):
             self.assertNotIn(forbidden, code)
 
     def test_cleanup_requires_the_derived_workspace_ownership_guards(self):
@@ -427,6 +472,34 @@ class GhcrScriptTests(unittest.TestCase):
         self.assert_process_gone(int(child_file.read_text()))
         self.assert_process_gone(int(holder_file.read_text()))
         self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_purge_dry_run_is_never_applied_and_accepts_only_two_outcomes(self):
+        stub = self.bin / 'gh-tofu'
+        stub.write_text(PURGE_CLI)
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        overrides, _, _ = self.lifecycle_env()
+        cases = {
+            # mode: (script exit, text that must appear, where it must appear)
+            'banner': (0, 'All lifecycle checks passed', 'stdout'),
+            'lock': (0, 'Purge dry run refused as expected', 'stdout'),
+            'other': (1, 'failed for a reason other than a concurrent lock', 'stderr'),
+            'silent': (1, 'did not print its report banner', 'stderr'),
+        }
+        for mode, (status, needle, stream) in cases.items():
+            with self.subTest(mode=mode):
+                for stale in (self.work / 'history', self.work / 'value', self.log):
+                    stale.unlink(missing_ok=True)
+                result = self.run_script(FAKE_PURGE_MODE=mode, **overrides)
+                output = {'stdout': result.stdout, 'stderr': result.stderr}
+                self.assertEqual(result.returncode, status, output)
+                self.assertIn(needle, output[stream])
+                purge_calls = [line for line in self.log.read_text().splitlines()
+                               if 'oras purge' in line]
+                self.assertEqual(len(purge_calls), 1, purge_calls)
+                self.assertTrue(purge_calls[0].endswith(' oras purge'), purge_calls[0])
+                self.assertIn('workspace delete -force gh-tofu-ci-12345-1',
+                              self.log.read_text())
+                self.assertEqual(list(self.tmpdir.iterdir()), [])
 
     def test_unconfirmed_teardown_skips_deletion_and_reports_the_orphan(self):
         self.install_lifecycle_cli(unkillable_tree=True)
