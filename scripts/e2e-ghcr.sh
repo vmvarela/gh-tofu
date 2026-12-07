@@ -8,6 +8,7 @@
 #
 # GHCR package versions live under /orgs/<owner>/packages/<type>/<name>/versions/<id>.
 # This test never calls that API; cleanup goes through the CLI workspace command.
+# It also runs one oras purge dry run, which reads package-level metadata through the CLI and deletes nothing.
 set -euo pipefail
 
 if [[ "${GH_TOFU_GHCR_E2E:-}" != "1" ]]; then
@@ -423,6 +424,22 @@ fi
 AFTER_VALUE="$(tofu_ws "$READER" output -raw value)"
 if [[ "$AFTER_VALUE" != "three" ]]; then
   fail "post-contention read did not observe the state written under lock."
+fi
+
+echo "Checking that a purge dry run reports without deleting"
+set +e
+tofu_ws "$READER" oras purge >"$WORK/purge-dry-run.log" 2>&1
+PURGE_STATUS=$?
+set -e
+if [[ "$PURGE_STATUS" -ne 0 ]]; then
+  if ! grep -q "live lock tag" "$WORK/purge-dry-run.log"; then
+    fail "oras purge dry run failed for a reason other than a concurrent lock (exit $PURGE_STATUS)."
+  fi
+  # Another run of this workflow holds a lock in the shared package. The
+  # refusal is the documented behaviour, so the check passes.
+  echo "Purge dry run refused as expected: another run holds a lock in the shared package."
+elif ! grep -q "Dry run: nothing was deleted" "$WORK/purge-dry-run.log"; then
+  fail "oras purge dry run did not print its report banner."
 fi
 
 echo "All lifecycle checks passed; deleting the run-owned workspace"

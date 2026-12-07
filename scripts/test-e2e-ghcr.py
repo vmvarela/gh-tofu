@@ -35,6 +35,7 @@ if [ -n "${FAKE_FAIL_MATCH:-}" ]; then
 fi
 case "$*" in
   *"workspace list"*) printf '* gh-tofu-e2e-anchor\\n'; exit 0 ;;
+  *"oras purge"*) printf 'Dry run: nothing was deleted. 0 candidates, 0 tagged versions kept.\\n'; exit 0 ;;
 esac
 if [ -n "${FAKE_HANG_MARKER:-}" ] && [ -n "${FAKE_HANG_MATCH:-}" ] &&
   [ ! -e "$FAKE_HANG_MARKER" ]; then
@@ -57,6 +58,7 @@ LIFECYCLE_CLI = '''#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_LOG"
 case "$*" in
   *"workspace list"*) printf '* gh-tofu-e2e-anchor\\n'; exit 0 ;;
+  *"oras purge"*) printf 'Dry run: nothing was deleted. 0 candidates, 0 tagged versions kept.\\n'; exit 0 ;;
   *"workspace delete"*)
     pid="$(cat "$FAKE_CHILD_PID_FILE" 2>/dev/null || true)"
     if [ -n "$pid" ]; then

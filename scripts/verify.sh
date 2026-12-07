@@ -66,6 +66,18 @@ fi
       -ldflags "-X github.com/opentofu/opentofu/version.dev=no" \
       -o "$GH_TOFU_VERIFY_ARM64_OUTPUT" ./cmd/tofu
   fi
+
+  # The pinned oras-state release owns locking, retention, deletion and purge
+  # semantics; its unit tests run against the exact version in go.sum.
+  ORAS_STATE_DIR="$(GOWORK=off go list -m -f '{{.Dir}}' github.com/vmvarela/oras-state)"
+  if [[ -z "$ORAS_STATE_DIR" || ! -f "$ORAS_STATE_DIR/go.mod" ]]; then
+    echo "ERROR: could not locate the pinned oras-state module" >&2
+    exit 1
+  fi
+  (
+    cd "$ORAS_STATE_DIR"
+    env -u TF_ORAS_ZOT_TEST -u TF_ORAS_GHCR_TEST -u TF_ORAS_GHCR_TOKEN -u TF_ORAS_HARBOR_TEST GOWORK=off go test ./...
+  )
 )
 
 if [[ -n "${GH_TOFU_VERIFY_OUTPUT:-}" ]]; then
