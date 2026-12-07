@@ -1,5 +1,5 @@
 diff --git a/go.mod b/go.mod
-index 1ccc02569..bb88d4a3f 100644
+index 1ccc02569..56ad1ebe2 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -20,7 +20,7 @@ require (
@@ -15,7 +15,7 @@ index 1ccc02569..bb88d4a3f 100644
  	github.com/tencentyun/cos-go-sdk-v5 v0.7.70
  	github.com/ulikunitz/xz v0.5.16
  	github.com/urfave/cli/v3 v3.10.1
-+	github.com/vmvarela/oras-state v0.6.0
++	github.com/vmvarela/oras-state v0.6.2
  	github.com/xanzy/ssh-agent v0.3.3
  	github.com/xlab/treeprint v1.2.0
  	github.com/zclconf/go-cty v1.19.0
@@ -67,7 +67,7 @@ index 1ccc02569..bb88d4a3f 100644
  	google.golang.org/genproto v0.0.0-20260715232425-e75dac1f907d // indirect
  	google.golang.org/genproto/googleapis/api v0.0.0-20260803160001-6ac0973c030d // indirect
 diff --git a/go.sum b/go.sum
-index e87e6830c..3d2e763d1 100644
+index e87e6830c..9add1ace4 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -51,8 +51,8 @@ github.com/AzureAD/microsoft-authentication-extensions-for-go/cache v0.1.1 h1:WJ
@@ -105,8 +105,8 @@ index e87e6830c..3d2e763d1 100644
  github.com/vmihailenco/msgpack/v5 v5.3.5/go.mod h1:7xyJ9e+0+9SaZT0Wt1RGleJXzli6Q/V5KbhBonMG9jc=
  github.com/vmihailenco/tagparser/v2 v2.0.0 h1:y09buUbR+b5aycVFQs/g70pqKVZNBmxwAhO7/IwNM9g=
  github.com/vmihailenco/tagparser/v2 v2.0.0/go.mod h1:Wri+At7QHww0WTrCBeu4J6bNtoV6mEfg5OIWRZA9qds=
-+github.com/vmvarela/oras-state v0.6.0 h1:5s89J7qBtiDxr4g8jM1e9v9mPARxKR6fKl2I2GqkMgU=
-+github.com/vmvarela/oras-state v0.6.0/go.mod h1:XTKhXb94eQxEfo0neN3inVIT8Iu8M9jedPTb+fV+MpA=
++github.com/vmvarela/oras-state v0.6.2 h1:40RKae8aGr4Ey8X+ibTN0IzrFxLeeRPM1zkjiqVoH1w=
++github.com/vmvarela/oras-state v0.6.2/go.mod h1:XTKhXb94eQxEfo0neN3inVIT8Iu8M9jedPTb+fV+MpA=
  github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
  github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
  github.com/xanzy/ssh-agent v0.3.3 h1:+/15pJfg/RsTxqYcX6fHqOXZwwMP+2VyYWJeWM2qQFM=
