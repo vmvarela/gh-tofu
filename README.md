@@ -205,7 +205,7 @@ version as sensitive too.
 | `max_state_size` | `0` | Maximum state size in bytes. `0` uses the 256 MiB default. |
 | `ca_file` | unset | PEM CA bundle to trust for the registry. |
 | `insecure` | `false` | Plain HTTP and skipped TLS verification. Use only for local test registries. Rejected for `ghcr.io`. With `insecure`, credentials go only to the registry host. |
-| `retry_max`, `retry_wait_min`, `retry_wait_max` | `2`, `1`, `30` | Retries for transient registry errors. Lock acquisition is never retried as a whole. Waits are in seconds. |
+| `retry_max`, `retry_wait_min`, `retry_wait_max` | `2`, `1`, `30` | Retries for transient registry errors. A failed lock acquisition is retried only when the lock tag cannot have been published. Waits are in seconds. |
 | `rate_limit`, `rate_limit_burst` | `0`, `0` | Registry requests per second. `0` disables rate limiting. |
 
 ## State history

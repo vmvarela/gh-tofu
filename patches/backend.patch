@@ -819,10 +819,10 @@ index 000000000..62f05ca6d
 +}
 diff --git a/internal/backend/remote-state/oras/client.go b/internal/backend/remote-state/oras/client.go
 new file mode 100644
-index 000000000..546568cb1
+index 000000000..e44997b13
 --- /dev/null
 +++ b/internal/backend/remote-state/oras/client.go
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,117 @@
 +package oras
 +
 +import (
@@ -897,12 +897,14 @@ index 000000000..546568cb1
 +		}
 +	}
 +
-+	// Lock is not retried by the adapter: oras-state already retries transient
-+	// acquisition failures internally. A whole-Lock retry can re-read the lock
-+	// a partially failed attempt published and report this process's own
-+	// orphaned lock as held by another writer, hiding the library's
-+	// "may remain locked" diagnostic.
-+	id, err := c.client.Lock(ctx, c.workspace, shared)
++	// Only failures that cannot have published a lock tag are retried; see
++	// isLockRetryable. Retrying anything else can re-read the lock a partially
++	// failed attempt published and report this process's own orphaned lock as
++	// held by another writer, hiding the library's "may remain locked"
++	// diagnostic.
++	id, err := withRetry(ctx, c.retryCfg, func(ctx context.Context) (string, error) {
++		return c.client.Lock(ctx, c.workspace, shared)
++	})
 +	if err == nil {
 +		c.lockID = id
 +		return id, nil
@@ -1330,14 +1332,16 @@ index 000000000..a30b3b066
 +}
 diff --git a/internal/backend/remote-state/oras/lock_retry_test.go b/internal/backend/remote-state/oras/lock_retry_test.go
 new file mode 100644
-index 000000000..0c04a3870
+index 000000000..cdef2d58d
 --- /dev/null
 +++ b/internal/backend/remote-state/oras/lock_retry_test.go
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,92 @@
 +package oras
 +
 +import (
 +	"context"
++	"errors"
++	"fmt"
 +	"net/http"
 +	"net/http/httptest"
 +	"strings"
@@ -1350,17 +1354,14 @@ index 000000000..0c04a3870
 +	"github.com/opentofu/opentofu/internal/states/statemgr"
 +)
 +
-+// Lock must not be retried by the adapter: oras-state retries acquisition
-+// internally. A whole-Lock retry re-reads the lock a partially failed attempt
-+// published and reports it as a rival's, stranding this process's own lock.
-+// Both sides use the same library configuration, so the library's internal
-+// retries cancel out; only the adapter's own loop can add requests.
-+func TestLockIsNotRetriedByTheAdapter(t *testing.T) {
++// Lock retries transient failures raised before anything was published. Both
++// sides use the same library configuration, so the library's internal retries
++// cancel out; only the adapter's own loop can add requests.
++func TestLockRetriesTransientFailuresBeforePublication(t *testing.T) {
 +	t.Setenv("ORAS_TOKEN", "")
 +	var requests atomic.Int64
-+	// The server answers too slowly for the client timeout; a net timeout is
-+	// transient for isTransientError, so an adapter-level retry would re-issue
-+	// the call.
++	// Every request times out for the client, well before anything could be
++	// published: a net timeout is transient for isTransientError.
 +	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 +		requests.Add(1)
 +		time.Sleep(200 * time.Millisecond)
@@ -1392,9 +1393,39 @@ index 000000000..0c04a3870
 +
 +	requests.Store(0)
 +	rc := &RemoteClient{client: newLibClient(t), workspace: "ws", retryCfg: retry}
-+	_, _ = rc.Lock(ctx, info)
-+	if got := requests.Load(); got != baseline {
-+		t.Fatalf("Lock issued %d requests, want %d (one library call)", got, baseline)
++	if _, err := rc.Lock(ctx, info); err == nil {
++		t.Fatal("Lock succeeded against a server that never answers")
++	}
++	if got := requests.Load(); got <= baseline {
++		t.Fatalf("Lock issued %d requests, want more than the %d of one library call: transient failures before publication are not retried", got, baseline)
++	}
++}
++
++// A failed attempt that may have published the lock tag is never retried: the
++// retry would read this process's own lock back and report it as a rival's.
++func TestLockIsNotRetriedOnceAPublishIsPossible(t *testing.T) {
++	transient := errors.New("unexpected EOF")
++	stranded := fmt.Errorf("failed to verify lock acquisition: %w; additionally, lock-tag cleanup failed (the workspace may remain locked under tag %q until it is cleared via Unlock or TTL expiry)", transient, "state-lock")
++	moved := fmt.Errorf("%w: lock tag moved during acquisition: %w", orasstate.ErrMutableTagMoved, transient)
++
++	tests := map[string]struct {
++		err  error
++		want bool
++	}{
++		"transient before publication": {transient, true},
++		"timeout before publication":   {context.DeadlineExceeded, true},
++		"stranded lock":                {stranded, false},
++		"lock tag moved or unknown":    {moved, false},
++		"rival holds the lock":         {&orasstate.LockError{Err: errors.New("state is locked")}, false},
++		"lost race":                    {&orasstate.LockError{Err: moved}, false},
++		"plain failure":                {errors.New("repository not found"), false},
++	}
++	for name, tc := range tests {
++		t.Run(name, func(t *testing.T) {
++			if got := isLockRetryable(tc.err); got != tc.want {
++				t.Fatalf("isLockRetryable() = %v, want %v for %v", got, tc.want, tc.err)
++			}
++		})
 +	}
 +}
 diff --git a/internal/backend/remote-state/oras/repository.go b/internal/backend/remote-state/oras/repository.go
@@ -1712,10 +1743,10 @@ index 000000000..d7e2f0967
 +}
 diff --git a/internal/backend/remote-state/oras/retry.go b/internal/backend/remote-state/oras/retry.go
 new file mode 100644
-index 000000000..33c9cde62
+index 000000000..87230eb74
 --- /dev/null
 +++ b/internal/backend/remote-state/oras/retry.go
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,114 @@
 +package oras
 +
 +import (
@@ -1726,6 +1757,7 @@ index 000000000..33c9cde62
 +	"strings"
 +	"time"
 +
++	orasstate "github.com/vmvarela/oras-state"
 +	orasErrcode "oras.land/oras-go/v2/registry/remote/errcode"
 +)
 +
@@ -1812,6 +1844,22 @@ index 000000000..33c9cde62
 +		strings.Contains(msg, "unexpected eof") ||
 +		strings.Contains(msg, "read: eof") ||
 +		msg == "eof"
++}
++
++// isLockRetryable reports whether a failed Lock may be retried as a whole.
++// Only errors raised before the lock tag was published qualify. Once an
++// attempt may have published, a retry would read that tag back and report this
++// process's own lock as another writer's.
++func isLockRetryable(err error) bool {
++	var lockErr *orasstate.LockError
++	if errors.As(err, &lockErr) || errors.Is(err, orasstate.ErrMutableTagMoved) {
++		return false
++	}
++	// shortcut: oras-state has no sentinel for "published, cleanup failed"; match its text until it exports one.
++	if strings.Contains(err.Error(), "may remain locked") {
++		return false
++	}
++	return isTransientError(err)
 +}
 diff --git a/internal/backend/remote-state/oras/transport.go b/internal/backend/remote-state/oras/transport.go
 new file mode 100644
