@@ -128,6 +128,8 @@ Quick reference:
 | `mutable OCI tag moved or ambiguous` | The write's outcome is unknown | Inspect remote state before doing anything |
 | `state published under "…", but publishing version tag "…" failed` | Partial: state publication succeeded, history publication failed | Read current state and audit history |
 | `Failed to save state` after apply, plus `errored.tfstate` in the working directory | State save failed, local snapshot kept | Follow the recovery steps, then push the snapshot if it is the newest |
+| `may remain locked under tag` until cleared | Lock acquisition published a lock tag but could not verify it and could not clean it up | Re-run the command once (a new run reports the lock with its holder ID); if it still fails, `tofu force-unlock <ID>` with the ID from the error message |
+| `ErrForeignAlias` / "foreign alias" from `tofu workspace delete`, history retention or `oras purge` | Another tag in the registry points at a manifest the command would delete, so nothing was deleted | Remove or re-point that tag deliberately and re-run; do not delete by digest by hand |
 
 ### Stuck lock
 
