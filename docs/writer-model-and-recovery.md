@@ -1,7 +1,7 @@
 # Writer model and state recovery
 
 This document describes gh-tofu 1.13.x — the `oras` backend built on
-[oras-state](https://github.com/vmvarela/oras-state) `v0.6.0`. It states the
+[oras-state](https://github.com/vmvarela/oras-state) `v0.6.2`. It states the
 writer model the backend supports, how to serialize writers outside gh-tofu,
 and how to recover after lock or publication failures.
 
