@@ -25,18 +25,24 @@ HOLDER_LOG="$WORK/holder.log"
 CONTAINER="gh-tofu-zot-$RANDOM-$$"
 HOLDER_PID=""
 
+# Only ever signal a process that is still the sleeper we started.
+kill_sleeper() {
+  if [[ ! -f "$LOCK_MARKER.pid" ]]; then
+    return 0
+  fi
+  local sleeper
+  sleeper="$(cat "$LOCK_MARKER.pid" 2>/dev/null || true)"
+  if [[ -n "$sleeper" ]] && [[ "$(ps -p "$sleeper" -o comm= 2>/dev/null)" == *sleep ]]; then
+    kill -9 "$sleeper" >/dev/null 2>&1 || true
+  fi
+}
+
 cleanup() {
   if [[ -n "$HOLDER_PID" ]] && kill -0 "$HOLDER_PID" >/dev/null 2>&1; then
     kill "$HOLDER_PID" >/dev/null 2>&1 || true
     wait "$HOLDER_PID" >/dev/null 2>&1 || true
   fi
-  if [[ -f "$LOCK_MARKER.pid" ]]; then
-    sleeper="$(cat "$LOCK_MARKER.pid" 2>/dev/null || true)"
-    # Only ever signal a process that is still the sleeper we started.
-    if [[ -n "$sleeper" ]] && [[ "$(ps -p "$sleeper" -o comm= 2>/dev/null)" == *sleep ]]; then
-      kill -9 "$sleeper" >/dev/null 2>&1 || true
-    fi
-  fi
+  kill_sleeper
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -301,10 +307,7 @@ fi
 kill -9 "$HOLDER_PID" >/dev/null 2>&1 || true
 wait "$HOLDER_PID" >/dev/null 2>&1 || true
 HOLDER_PID=""
-sleeper="$(cat "$LOCK_MARKER.pid" 2>/dev/null || true)"
-if [[ -n "$sleeper" ]] && [[ "$(ps -p "$sleeper" -o comm= 2>/dev/null)" == *sleep ]]; then
-  kill -9 "$sleeper" >/dev/null 2>&1 || true
-fi
+kill_sleeper
 
 set +e
 STALE_OUTPUT="$("$GH_TOFU_BIN" -chdir="$READER" plan \
