@@ -129,8 +129,9 @@ def permissions(block):
     return values
 
 
-def step_block(job, marker):
-    start = next(i for i, line in enumerate(job) if line.strip() == marker)
+def step_block(job, marker, prefix=False):
+    match = (lambda text: text.startswith(marker)) if prefix else (lambda text: text == marker)
+    start = next(i for i, line in enumerate(job) if match(line.strip()))
     end = next((i for i in range(start + 1, len(job))
                 if job[i].strip() and indent(job[i]) <= indent(job[start])), len(job))
     return job[start:end]
@@ -189,7 +190,7 @@ class GhcrWorkflowTests(unittest.TestCase):
 
     def test_checkout_pins_the_trigger_sha_and_drops_credentials(self):
         checkout = [line.strip() for line in
-                    step_block(self.job, '- uses: actions/checkout@v7')]
+                    step_block(self.job, '- uses: actions/checkout@', prefix=True)]
         self.assertIn('ref: ${{ github.sha }}', checkout)
         self.assertIn('persist-credentials: false', checkout)
 
