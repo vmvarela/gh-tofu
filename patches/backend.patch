@@ -819,10 +819,10 @@ index 000000000..62f05ca6d
 +}
 diff --git a/internal/backend/remote-state/oras/client.go b/internal/backend/remote-state/oras/client.go
 new file mode 100644
-index 000000000..e44997b13
+index 000000000..78e1a0621
 --- /dev/null
 +++ b/internal/backend/remote-state/oras/client.go
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,123 @@
 +package oras
 +
 +import (
@@ -912,6 +912,12 @@ index 000000000..e44997b13
 +
 +	var lockErr *orasstate.LockError
 +	if errors.As(err, &lockErr) {
++		// The library also reports our own lock as contention when it published
++		// the lock tag but could not read it back. Name it, so it is not
++		// mistaken for another writer's lock.
++		if info != nil && lockErr.Info != nil && lockErr.Info.ID == info.ID {
++			return "", fmt.Errorf("the lock tag of workspace %q already holds this operation's lock (ID %s) and it could not be verified; unlock it with force-unlock %s or wait for its lease to expire: %s", c.workspace, info.ID, info.ID, err)
++		}
 +		var lockInfo *statemgr.LockInfo
 +		if lockErr.Info != nil {
 +			lockInfo = &statemgr.LockInfo{
