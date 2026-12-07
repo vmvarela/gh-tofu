@@ -10,7 +10,7 @@ if [[ ! -x "$GH_TOFU_BIN" ]]; then
   exit 1
 fi
 
-for command in docker curl; do
+for command in docker curl python3; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "ERROR: required command not found: $command" >&2
     exit 1
@@ -85,7 +85,15 @@ output "value" {
 }
 HCL
 
-sed -i "s/__PORT__/$PORT/g" "$WRITER/main.tf"
+python3 - "$WRITER/main.tf" "$PORT" <<'PY'
+import sys
+
+path, port = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text.replace("__PORT__", port))
+PY
 cp "$WRITER/main.tf" "$READER/main.tf"
 
 export TF_IN_AUTOMATION=1
@@ -168,7 +176,7 @@ if "one" not in json.dumps(state):
     raise SystemExit("history pull did not write version 1 state")
 PY
 
-HISTORY_MODE="$(stat -c '%a' "$HISTORY_FILE")"
+HISTORY_MODE="$(python3 -c 'import os, stat, sys; print(format(stat.S_IMODE(os.stat(sys.argv[1]).st_mode), "o"))' "$HISTORY_FILE")"
 if [[ "$HISTORY_MODE" != "600" ]]; then
   echo "ERROR: history pull created $HISTORY_FILE with mode $HISTORY_MODE, expected 600." >&2
   exit 1
@@ -280,7 +288,15 @@ resource "terraform_data" "value" {
   }
 }
 HCL
-sed -i "s/__PORT__/$PORT/g" "$TTL_DIR/main.tf"
+python3 - "$TTL_DIR/main.tf" "$PORT" <<'PY'
+import sys
+
+path, port = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text.replace("__PORT__", port))
+PY
 
 export TF_BACKEND_ORAS_LOCK_TTL="1"
 "$GH_TOFU_BIN" -chdir="$TTL_DIR" init -input=false -no-color >/dev/null
