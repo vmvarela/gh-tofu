@@ -1,5 +1,5 @@
 diff --git a/go.mod b/go.mod
-index 1ccc02569..56ad1ebe2 100644
+index 1ccc02569..fd049ebbc 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -20,7 +20,7 @@ require (
@@ -15,7 +15,7 @@ index 1ccc02569..56ad1ebe2 100644
  	github.com/tencentyun/cos-go-sdk-v5 v0.7.70
  	github.com/ulikunitz/xz v0.5.16
  	github.com/urfave/cli/v3 v3.10.1
-+	github.com/vmvarela/oras-state v0.6.2
++	github.com/vmvarela/oras-state v0.6.3
  	github.com/xanzy/ssh-agent v0.3.3
  	github.com/xlab/treeprint v1.2.0
  	github.com/zclconf/go-cty v1.19.0
@@ -54,7 +54,7 @@ index 1ccc02569..56ad1ebe2 100644
  	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
  	github.com/oklog/run v1.1.0 // indirect
  	github.com/opentracing/opentracing-go v1.2.1-0.20220228012449-10b1cf09e00b // indirect
-+	github.com/oras-project/oras-go/v3 v3.0.0 // indirect
++	github.com/oras-project/oras-go/v3 v3.1.0 // indirect
  	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
  	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
  	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
@@ -67,7 +67,7 @@ index 1ccc02569..56ad1ebe2 100644
  	google.golang.org/genproto v0.0.0-20260715232425-e75dac1f907d // indirect
  	google.golang.org/genproto/googleapis/api v0.0.0-20260803160001-6ac0973c030d // indirect
 diff --git a/go.sum b/go.sum
-index e87e6830c..9add1ace4 100644
+index e87e6830c..77d91efed 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -51,8 +51,8 @@ github.com/AzureAD/microsoft-authentication-extensions-for-go/cache v0.1.1 h1:WJ
@@ -96,8 +96,8 @@ index e87e6830c..9add1ace4 100644
  github.com/opentofu/svchost v0.0.0-20260410171206-1a42986aa3f4/go.mod h1:0kKTcD9hUrbAz41GWp8USa/+OuI8QKirU3qdCWNa3jI=
  github.com/opentracing/opentracing-go v1.2.1-0.20220228012449-10b1cf09e00b h1:FfH+VrHHk6Lxt9HdVS0PXzSXFyS2NbZKXv33FYPol0A=
  github.com/opentracing/opentracing-go v1.2.1-0.20220228012449-10b1cf09e00b/go.mod h1:AC62GU6hc0BrNm+9RK9VSiwa/EUe1bkIeFORAMcHvJU=
-+github.com/oras-project/oras-go/v3 v3.0.0 h1:Aq6hmOEGahuD2UrKrpw5V3oCyCKtCs6xf/MPFDJ3XGo=
-+github.com/oras-project/oras-go/v3 v3.0.0/go.mod h1:jt0+rBVbpB3LeazooQx4raSrZ8evpnNLDlrSoJZvbh4=
++github.com/oras-project/oras-go/v3 v3.1.0 h1:r3lONkuKkEeCue3FoBx6gBIsTUiv/jwfY3vNhzPrqjI=
++github.com/oras-project/oras-go/v3 v3.1.0/go.mod h1:sv+3lj1XIhXVlucFv95FGjewb6X6HWlkOGRHlaAqjJM=
  github.com/pascaldekloe/goe v0.1.0 h1:cBOtyMzM9HTpWjXfbbunk26uA6nG3a8n06Wieeh0MwY=
  github.com/pascaldekloe/goe v0.1.0/go.mod h1:lzWF7FIEvWOWxwDKqyGYQf6ZUaNfKdP144TG7ZOy1lc=
  github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c h1:+mdjkGKdHQG3305AYmdv1U2eRNDiU2ErMBj1gwrq8eQ=
@@ -105,8 +105,8 @@ index e87e6830c..9add1ace4 100644
  github.com/vmihailenco/msgpack/v5 v5.3.5/go.mod h1:7xyJ9e+0+9SaZT0Wt1RGleJXzli6Q/V5KbhBonMG9jc=
  github.com/vmihailenco/tagparser/v2 v2.0.0 h1:y09buUbR+b5aycVFQs/g70pqKVZNBmxwAhO7/IwNM9g=
  github.com/vmihailenco/tagparser/v2 v2.0.0/go.mod h1:Wri+At7QHww0WTrCBeu4J6bNtoV6mEfg5OIWRZA9qds=
-+github.com/vmvarela/oras-state v0.6.2 h1:40RKae8aGr4Ey8X+ibTN0IzrFxLeeRPM1zkjiqVoH1w=
-+github.com/vmvarela/oras-state v0.6.2/go.mod h1:XTKhXb94eQxEfo0neN3inVIT8Iu8M9jedPTb+fV+MpA=
++github.com/vmvarela/oras-state v0.6.3 h1:fTOsqfr3y86hTNyOSXrgTgPQ1223Sw/xNo1SXFGLmZg=
++github.com/vmvarela/oras-state v0.6.3/go.mod h1:7KweYRX9CVuw1o4RHrq8dbMlH2cfUpq2DnVZLg9nqdI=
  github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
  github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
  github.com/xanzy/ssh-agent v0.3.3 h1:+/15pJfg/RsTxqYcX6fHqOXZwwMP+2VyYWJeWM2qQFM=
@@ -819,10 +819,10 @@ index 000000000..62f05ca6d
 +}
 diff --git a/internal/backend/remote-state/oras/client.go b/internal/backend/remote-state/oras/client.go
 new file mode 100644
-index 000000000..521b3bdfa
+index 000000000..965552d08
 --- /dev/null
 +++ b/internal/backend/remote-state/oras/client.go
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,112 @@
 +package oras
 +
 +import (
@@ -897,14 +897,9 @@ index 000000000..521b3bdfa
 +		}
 +	}
 +
-+	// Only failures that cannot have published a lock tag are retried; see
-+	// isLockRetryable. Retrying anything else can re-read the lock a partially
-+	// failed attempt published and report this process's own orphaned lock as
-+	// held by another writer, hiding the library's "may remain locked"
-+	// diagnostic.
-+	id, err := withRetryIf(ctx, c.retryCfg, isLockRetryable, func(ctx context.Context) (string, error) {
-+		return c.client.Lock(ctx, c.workspace, shared)
-+	})
++	// oras-state retries safe steps and verifies ambiguous publications.
++	// Retrying all of Lock could hide a failed cleanup behind a contention error.
++	id, err := c.client.Lock(ctx, c.workspace, shared)
 +	if err == nil {
 +		c.lockID = id
 +		return id, nil
@@ -912,12 +907,6 @@ index 000000000..521b3bdfa
 +
 +	var lockErr *orasstate.LockError
 +	if errors.As(err, &lockErr) {
-+		// The library also reports our own lock as contention when it published
-+		// the lock tag but could not read it back. Name it, so it is not
-+		// mistaken for another writer's lock.
-+		if info != nil && lockErr.Info != nil && lockErr.Info.ID == info.ID {
-+			return "", fmt.Errorf("the lock tag of workspace %q already holds this operation's lock (ID %s) and it could not be verified; unlock it with force-unlock %s or wait for its lease to expire: %s", c.workspace, info.ID, info.ID, err)
-+		}
 +		var lockInfo *statemgr.LockInfo
 +		if lockErr.Info != nil {
 +			lockInfo = &statemgr.LockInfo{
@@ -1338,16 +1327,14 @@ index 000000000..a30b3b066
 +}
 diff --git a/internal/backend/remote-state/oras/lock_retry_test.go b/internal/backend/remote-state/oras/lock_retry_test.go
 new file mode 100644
-index 000000000..b3c57f179
+index 000000000..a6a346fa5
 --- /dev/null
 +++ b/internal/backend/remote-state/oras/lock_retry_test.go
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,62 @@
 +package oras
 +
 +import (
 +	"context"
-+	"errors"
-+	"fmt"
 +	"net/http"
 +	"net/http/httptest"
 +	"strings"
@@ -1360,15 +1347,14 @@ index 000000000..b3c57f179
 +	"github.com/opentofu/opentofu/internal/states/statemgr"
 +)
 +
-+// Lock retries transient failures raised before anything was published, using
-+// the retry gate that refuses to retry a possible publication. Both sides use
-+// the same library configuration, so the library's internal retries cancel
-+// out; only the adapter's own loop can add requests.
-+func TestLockRetriesTransientFailuresBeforePublication(t *testing.T) {
++// Compare the adapter with one library call so the library's internal
++// retries do not count as extra attempts by the adapter.
++func TestLockIsNotRetriedByTheAdapter(t *testing.T) {
 +	t.Setenv("ORAS_TOKEN", "")
 +	var requests atomic.Int64
-+	// Every request times out for the client, well before anything could be
-+	// published: a net timeout is transient for isTransientError.
++	// The server answers too slowly for the client timeout; a net timeout is
++	// transient for isTransientError, so an adapter-level retry would re-issue
++	// the call.
 +	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 +		requests.Add(1)
 +		time.Sleep(200 * time.Millisecond)
@@ -1403,63 +1389,8 @@ index 000000000..b3c57f179
 +	if _, err := rc.Lock(ctx, info); err == nil {
 +		t.Fatal("Lock succeeded against a server that never answers")
 +	}
-+	if got := requests.Load(); got <= baseline {
-+		t.Fatalf("Lock issued %d requests, want more than the %d of one library call: transient failures before publication are not retried", got, baseline)
-+	}
-+}
-+
-+// A failed attempt that may have published the lock tag is not retryable: a
-+// retry would read this process's own lock back and report it as a rival's.
-+func TestIsLockRetryableOnlyBeforePublication(t *testing.T) {
-+	transient := errors.New("unexpected EOF")
-+	stranded := fmt.Errorf("failed to verify lock acquisition: %w; additionally, lock-tag cleanup failed (the workspace may remain locked under tag %q until it is cleared via Unlock or TTL expiry)", transient, "state-lock")
-+	moved := fmt.Errorf("%w: lock tag moved during acquisition: %w", orasstate.ErrMutableTagMoved, transient)
-+
-+	tests := map[string]struct {
-+		err  error
-+		want bool
-+	}{
-+		"transient before publication": {transient, true},
-+		"timeout before publication":   {context.DeadlineExceeded, true},
-+		"stranded lock":                {stranded, false},
-+		"lock tag moved or unknown":    {moved, false},
-+		"rival holds the lock":         {&orasstate.LockError{Err: errors.New("state is locked")}, false},
-+		"lost race":                    {&orasstate.LockError{Err: moved}, false},
-+		"plain failure":                {errors.New("repository not found"), false},
-+	}
-+	for name, tc := range tests {
-+		t.Run(name, func(t *testing.T) {
-+			if got := isLockRetryable(tc.err); got != tc.want {
-+				t.Fatalf("isLockRetryable() = %v, want %v for %v", got, tc.want, tc.err)
-+			}
-+		})
-+	}
-+}
-+
-+// The gate Lock uses must stop after an error that may have published the lock
-+// tag, even when a transient cause would otherwise ask for another attempt.
-+func TestLockRetryGateStopsAfterAPossiblePublication(t *testing.T) {
-+	stranded := fmt.Errorf("unexpected EOF; additionally, lock-tag cleanup failed (the workspace may remain locked under tag %q)", "state-lock")
-+	calls := 0
-+	retry := RetryConfig{MaxAttempts: 3, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond, BackoffMultiplier: 2}
-+	_, err := withRetryIf(context.Background(), retry, isLockRetryable, func(context.Context) (struct{}, error) {
-+		calls++
-+		return struct{}{}, stranded
-+	})
-+	if err == nil || calls != 1 {
-+		t.Fatalf("got %d attempts and error %v, want 1 attempt keeping the error", calls, err)
-+	}
-+
-+	calls = 0
-+	_, err = withRetryIf(context.Background(), retry, isLockRetryable, func(context.Context) (struct{}, error) {
-+		calls++
-+		if calls < 3 {
-+			return struct{}{}, errors.New("unexpected EOF")
-+		}
-+		return struct{}{}, nil
-+	})
-+	if err != nil || calls != 3 {
-+		t.Fatalf("got %d attempts and error %v, want 3 attempts ending in success", calls, err)
++	if got := requests.Load(); got != baseline {
++		t.Fatalf("Lock issued %d requests, want %d (one library call)", got, baseline)
 +	}
 +}
 diff --git a/internal/backend/remote-state/oras/repository.go b/internal/backend/remote-state/oras/repository.go
@@ -1777,10 +1708,10 @@ index 000000000..d7e2f0967
 +}
 diff --git a/internal/backend/remote-state/oras/retry.go b/internal/backend/remote-state/oras/retry.go
 new file mode 100644
-index 000000000..83977dacc
+index 000000000..33c9cde62
 --- /dev/null
 +++ b/internal/backend/remote-state/oras/retry.go
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,97 @@
 +package oras
 +
 +import (
@@ -1791,7 +1722,6 @@ index 000000000..83977dacc
 +	"strings"
 +	"time"
 +
-+	orasstate "github.com/vmvarela/oras-state"
 +	orasErrcode "oras.land/oras-go/v2/registry/remote/errcode"
 +)
 +
@@ -1803,12 +1733,6 @@ index 000000000..83977dacc
 +}
 +
 +func withRetry[T any](ctx context.Context, cfg RetryConfig, operation func(context.Context) (T, error)) (T, error) {
-+	return withRetryIf(ctx, cfg, isTransientError, operation)
-+}
-+
-+// withRetryIf retries operation while retryable reports its error as worth
-+// another attempt.
-+func withRetryIf[T any](ctx context.Context, cfg RetryConfig, retryable func(error) bool, operation func(context.Context) (T, error)) (T, error) {
 +	var zero T
 +	var lastErr error
 +	if cfg.MaxAttempts <= 0 {
@@ -1828,7 +1752,7 @@ index 000000000..83977dacc
 +		if ctx.Err() != nil {
 +			return zero, ctx.Err()
 +		}
-+		if !retryable(err) {
++		if !isTransientError(err) {
 +			return zero, err
 +		}
 +		if attempt == cfg.MaxAttempts {
@@ -1884,22 +1808,6 @@ index 000000000..83977dacc
 +		strings.Contains(msg, "unexpected eof") ||
 +		strings.Contains(msg, "read: eof") ||
 +		msg == "eof"
-+}
-+
-+// isLockRetryable reports whether a failed Lock may be retried as a whole.
-+// Only errors raised before the lock tag was published qualify. Once an
-+// attempt may have published, a retry would read that tag back and report this
-+// process's own lock as another writer's.
-+func isLockRetryable(err error) bool {
-+	var lockErr *orasstate.LockError
-+	if errors.As(err, &lockErr) || errors.Is(err, orasstate.ErrMutableTagMoved) {
-+		return false
-+	}
-+	// shortcut: oras-state has no sentinel for "published, cleanup failed"; match its text until it exports one.
-+	if strings.Contains(err.Error(), "may remain locked") {
-+		return false
-+	}
-+	return isTransientError(err)
 +}
 diff --git a/internal/backend/remote-state/oras/transport.go b/internal/backend/remote-state/oras/transport.go
 new file mode 100644
