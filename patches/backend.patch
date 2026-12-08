@@ -1,5 +1,5 @@
 diff --git a/go.mod b/go.mod
-index 1ccc02569..bb88d4a3f 100644
+index 1ccc02569..fd049ebbc 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -20,7 +20,7 @@ require (
@@ -15,7 +15,7 @@ index 1ccc02569..bb88d4a3f 100644
  	github.com/tencentyun/cos-go-sdk-v5 v0.7.70
  	github.com/ulikunitz/xz v0.5.16
  	github.com/urfave/cli/v3 v3.10.1
-+	github.com/vmvarela/oras-state v0.6.0
++	github.com/vmvarela/oras-state v0.6.3
  	github.com/xanzy/ssh-agent v0.3.3
  	github.com/xlab/treeprint v1.2.0
  	github.com/zclconf/go-cty v1.19.0
@@ -54,7 +54,7 @@ index 1ccc02569..bb88d4a3f 100644
  	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
  	github.com/oklog/run v1.1.0 // indirect
  	github.com/opentracing/opentracing-go v1.2.1-0.20220228012449-10b1cf09e00b // indirect
-+	github.com/oras-project/oras-go/v3 v3.0.0 // indirect
++	github.com/oras-project/oras-go/v3 v3.1.0 // indirect
  	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
  	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
  	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
@@ -67,7 +67,7 @@ index 1ccc02569..bb88d4a3f 100644
  	google.golang.org/genproto v0.0.0-20260715232425-e75dac1f907d // indirect
  	google.golang.org/genproto/googleapis/api v0.0.0-20260803160001-6ac0973c030d // indirect
 diff --git a/go.sum b/go.sum
-index e87e6830c..3d2e763d1 100644
+index e87e6830c..77d91efed 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -51,8 +51,8 @@ github.com/AzureAD/microsoft-authentication-extensions-for-go/cache v0.1.1 h1:WJ
@@ -96,8 +96,8 @@ index e87e6830c..3d2e763d1 100644
  github.com/opentofu/svchost v0.0.0-20260410171206-1a42986aa3f4/go.mod h1:0kKTcD9hUrbAz41GWp8USa/+OuI8QKirU3qdCWNa3jI=
  github.com/opentracing/opentracing-go v1.2.1-0.20220228012449-10b1cf09e00b h1:FfH+VrHHk6Lxt9HdVS0PXzSXFyS2NbZKXv33FYPol0A=
  github.com/opentracing/opentracing-go v1.2.1-0.20220228012449-10b1cf09e00b/go.mod h1:AC62GU6hc0BrNm+9RK9VSiwa/EUe1bkIeFORAMcHvJU=
-+github.com/oras-project/oras-go/v3 v3.0.0 h1:Aq6hmOEGahuD2UrKrpw5V3oCyCKtCs6xf/MPFDJ3XGo=
-+github.com/oras-project/oras-go/v3 v3.0.0/go.mod h1:jt0+rBVbpB3LeazooQx4raSrZ8evpnNLDlrSoJZvbh4=
++github.com/oras-project/oras-go/v3 v3.1.0 h1:r3lONkuKkEeCue3FoBx6gBIsTUiv/jwfY3vNhzPrqjI=
++github.com/oras-project/oras-go/v3 v3.1.0/go.mod h1:sv+3lj1XIhXVlucFv95FGjewb6X6HWlkOGRHlaAqjJM=
  github.com/pascaldekloe/goe v0.1.0 h1:cBOtyMzM9HTpWjXfbbunk26uA6nG3a8n06Wieeh0MwY=
  github.com/pascaldekloe/goe v0.1.0/go.mod h1:lzWF7FIEvWOWxwDKqyGYQf6ZUaNfKdP144TG7ZOy1lc=
  github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c h1:+mdjkGKdHQG3305AYmdv1U2eRNDiU2ErMBj1gwrq8eQ=
@@ -105,8 +105,8 @@ index e87e6830c..3d2e763d1 100644
  github.com/vmihailenco/msgpack/v5 v5.3.5/go.mod h1:7xyJ9e+0+9SaZT0Wt1RGleJXzli6Q/V5KbhBonMG9jc=
  github.com/vmihailenco/tagparser/v2 v2.0.0 h1:y09buUbR+b5aycVFQs/g70pqKVZNBmxwAhO7/IwNM9g=
  github.com/vmihailenco/tagparser/v2 v2.0.0/go.mod h1:Wri+At7QHww0WTrCBeu4J6bNtoV6mEfg5OIWRZA9qds=
-+github.com/vmvarela/oras-state v0.6.0 h1:5s89J7qBtiDxr4g8jM1e9v9mPARxKR6fKl2I2GqkMgU=
-+github.com/vmvarela/oras-state v0.6.0/go.mod h1:XTKhXb94eQxEfo0neN3inVIT8Iu8M9jedPTb+fV+MpA=
++github.com/vmvarela/oras-state v0.6.3 h1:fTOsqfr3y86hTNyOSXrgTgPQ1223Sw/xNo1SXFGLmZg=
++github.com/vmvarela/oras-state v0.6.3/go.mod h1:7KweYRX9CVuw1o4RHrq8dbMlH2cfUpq2DnVZLg9nqdI=
  github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
  github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
  github.com/xanzy/ssh-agent v0.3.3 h1:+/15pJfg/RsTxqYcX6fHqOXZwwMP+2VyYWJeWM2qQFM=
@@ -819,7 +819,7 @@ index 000000000..62f05ca6d
 +}
 diff --git a/internal/backend/remote-state/oras/client.go b/internal/backend/remote-state/oras/client.go
 new file mode 100644
-index 000000000..2a8932617
+index 000000000..965552d08
 --- /dev/null
 +++ b/internal/backend/remote-state/oras/client.go
 @@ -0,0 +1,112 @@
@@ -897,9 +897,9 @@ index 000000000..2a8932617
 +		}
 +	}
 +
-+	id, err := withRetry(ctx, c.retryCfg, func(ctx context.Context) (string, error) {
-+		return c.client.Lock(ctx, c.workspace, shared)
-+	})
++	// oras-state retries safe steps and verifies ambiguous publications.
++	// Retrying all of Lock could hide a failed cleanup behind a contention error.
++	id, err := c.client.Lock(ctx, c.workspace, shared)
 +	if err == nil {
 +		c.lockID = id
 +		return id, nil
@@ -1324,6 +1324,74 @@ index 000000000..a30b3b066
 +			t.Fatalf("GitHub token leaked to non-GHCR registry: %+v", cred)
 +		}
 +	})
++}
+diff --git a/internal/backend/remote-state/oras/lock_retry_test.go b/internal/backend/remote-state/oras/lock_retry_test.go
+new file mode 100644
+index 000000000..a6a346fa5
+--- /dev/null
++++ b/internal/backend/remote-state/oras/lock_retry_test.go
+@@ -0,0 +1,62 @@
++package oras
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	orasstate "github.com/vmvarela/oras-state"
++
++	"github.com/opentofu/opentofu/internal/states/statemgr"
++)
++
++// Compare the adapter with one library call so the library's internal
++// retries do not count as extra attempts by the adapter.
++func TestLockIsNotRetriedByTheAdapter(t *testing.T) {
++	t.Setenv("ORAS_TOKEN", "")
++	var requests atomic.Int64
++	// The server answers too slowly for the client timeout; a net timeout is
++	// transient for isTransientError, so an adapter-level retry would re-issue
++	// the call.
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		requests.Add(1)
++		time.Sleep(200 * time.Millisecond)
++	}))
++	t.Cleanup(srv.Close)
++
++	newLibClient := func(t *testing.T) *orasstate.Client {
++		t.Helper()
++		c, err := orasstate.NewClient(strings.TrimPrefix(srv.URL, "http://"), "ns/state", orasstate.Config{
++			WorkspaceLayout: orasstate.WorkspaceLayoutLegacy,
++			PlainHTTP:       true,
++			HTTPClient:      &http.Client{Timeout: 30 * time.Millisecond},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return c
++	}
++	retry := RetryConfig{MaxAttempts: 3, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond, BackoffMultiplier: 2}
++	ctx := context.Background()
++	info := &statemgr.LockInfo{ID: "lock-retry-test", Operation: "test", Who: "test"}
++
++	requests.Store(0)
++	_, _ = newLibClient(t).Lock(ctx, "ws", orasstate.LockInfo{ID: info.ID, Operation: info.Operation, Who: info.Who})
++	baseline := requests.Load()
++	if baseline == 0 {
++		t.Fatal("library Lock issued no requests; the regression check would be vacuous")
++	}
++
++	requests.Store(0)
++	rc := &RemoteClient{client: newLibClient(t), workspace: "ws", retryCfg: retry}
++	if _, err := rc.Lock(ctx, info); err == nil {
++		t.Fatal("Lock succeeded against a server that never answers")
++	}
++	if got := requests.Load(); got != baseline {
++		t.Fatalf("Lock issued %d requests, want %d (one library call)", got, baseline)
++	}
 +}
 diff --git a/internal/backend/remote-state/oras/repository.go b/internal/backend/remote-state/oras/repository.go
 new file mode 100644

@@ -5,13 +5,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 source "$ROOT/gh-tofu.env"
 
-PATCHES=(
-  "$ROOT/patches/backend.patch"
-  "$ROOT/patches/history.patch"
-  "$ROOT/patches/init-assistant.patch"
-  "$ROOT/patches/oras-purge.patch"
-  "$ROOT/patches/workspace-exists.patch"
-)
+# shellcheck source=scripts/patch-list.sh
+source "$ROOT/scripts/patch-list.sh"
 
 for patch in "${PATCHES[@]}"; do
   if [[ ! -s "$patch" ]]; then

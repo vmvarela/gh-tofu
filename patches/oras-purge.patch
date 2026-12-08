@@ -443,7 +443,7 @@ index 000000000..09cc9a85f
 +			},
 +			apply:          true,
 +			wantCode:       1,
-+			wantStderr:     []string{"Purge verification incomplete", "listing surviving tags", "context deadline exceeded"},
++			wantStderr:     []string{"Purge verification incomplete", "before checking tags", "context deadline exceeded"},
 +			unwantedStderr: []string{"Confirmed deletions", `tag ""`},
 +		},
 +		"successful apply": {

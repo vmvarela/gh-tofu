@@ -5,6 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 source "$ROOT/gh-tofu.env"
 
+# shellcheck source=scripts/patch-list.sh
+source "$ROOT/scripts/patch-list.sh"
+
 sh -n "$ROOT/scripts/install.sh"
 
 WORK="$(mktemp -d)"
@@ -13,14 +16,6 @@ SRC="$WORK/opentofu"
 
 git clone --quiet --filter=blob:none https://github.com/opentofu/opentofu.git "$SRC"
 git -C "$SRC" checkout --quiet "$OPENTOFU_COMMIT"
-
-PATCHES=(
-  "$ROOT/patches/backend.patch"
-  "$ROOT/patches/history.patch"
-  "$ROOT/patches/init-assistant.patch"
-  "$ROOT/patches/oras-purge.patch"
-  "$ROOT/patches/workspace-exists.patch"
-)
 
 for patch in "${PATCHES[@]}"; do
   git -C "$SRC" apply --check "$patch"
@@ -62,6 +57,18 @@ fi
       -ldflags "-X github.com/opentofu/opentofu/version.dev=no" \
       -o "$GH_TOFU_VERIFY_ARM64_OUTPUT" ./cmd/tofu
   fi
+
+  # The pinned oras-state release owns locking, retention, deletion and purge
+  # semantics; its unit tests run against the exact version in go.sum.
+  ORAS_STATE_DIR="$(GOWORK=off go list -m -f '{{.Dir}}' github.com/vmvarela/oras-state)"
+  if [[ -z "$ORAS_STATE_DIR" || ! -f "$ORAS_STATE_DIR/go.mod" ]]; then
+    echo "ERROR: could not locate the pinned oras-state module" >&2
+    exit 1
+  fi
+  (
+    cd "$ORAS_STATE_DIR"
+    env -u TF_ORAS_ZOT_TEST -u TF_ORAS_GHCR_TEST -u TF_ORAS_GHCR_TOKEN -u TF_ORAS_HARBOR_TEST GOWORK=off go test ./...
+  )
 )
 
 if [[ -n "${GH_TOFU_VERIFY_OUTPUT:-}" ]]; then

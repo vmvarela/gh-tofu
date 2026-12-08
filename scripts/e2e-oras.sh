@@ -10,7 +10,7 @@ if [[ ! -x "$GH_TOFU_BIN" ]]; then
   exit 1
 fi
 
-for command in docker curl; do
+for command in docker curl python3; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "ERROR: required command not found: $command" >&2
     exit 1
@@ -25,11 +25,24 @@ HOLDER_LOG="$WORK/holder.log"
 CONTAINER="gh-tofu-zot-$RANDOM-$$"
 HOLDER_PID=""
 
+# Only ever signal a process that is still the sleeper we started.
+kill_sleeper() {
+  if [[ ! -f "$LOCK_MARKER.pid" ]]; then
+    return 0
+  fi
+  local sleeper
+  sleeper="$(cat "$LOCK_MARKER.pid" 2>/dev/null || true)"
+  if [[ -n "$sleeper" ]] && [[ "$(ps -p "$sleeper" -o comm= 2>/dev/null)" == *sleep ]]; then
+    kill -9 "$sleeper" >/dev/null 2>&1 || true
+  fi
+}
+
 cleanup() {
   if [[ -n "$HOLDER_PID" ]] && kill -0 "$HOLDER_PID" >/dev/null 2>&1; then
     kill "$HOLDER_PID" >/dev/null 2>&1 || true
     wait "$HOLDER_PID" >/dev/null 2>&1 || true
   fi
+  kill_sleeper
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -76,7 +89,7 @@ resource "terraform_data" "value" {
   triggers_replace = [var.value]
 
   provisioner "local-exec" {
-    command = "if [ -n \"$GH_TOFU_E2E_LOCK_MARKER\" ]; then touch \"$GH_TOFU_E2E_LOCK_MARKER\"; sleep \"$GH_TOFU_E2E_LOCK_SLEEP\"; fi"
+    command = "if [ -n \"$GH_TOFU_E2E_LOCK_MARKER\" ]; then echo $$ > \"$GH_TOFU_E2E_LOCK_MARKER.pid\"; touch \"$GH_TOFU_E2E_LOCK_MARKER\"; exec sleep \"$GH_TOFU_E2E_LOCK_SLEEP\"; fi"
   }
 }
 
@@ -85,7 +98,15 @@ output "value" {
 }
 HCL
 
-sed -i "s/__PORT__/$PORT/g" "$WRITER/main.tf"
+python3 - "$WRITER/main.tf" "$PORT" <<'PY'
+import sys
+
+path, port = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text.replace("__PORT__", port))
+PY
 cp "$WRITER/main.tf" "$READER/main.tf"
 
 export TF_IN_AUTOMATION=1
@@ -168,7 +189,7 @@ if "one" not in json.dumps(state):
     raise SystemExit("history pull did not write version 1 state")
 PY
 
-HISTORY_MODE="$(stat -c '%a' "$HISTORY_FILE")"
+HISTORY_MODE="$(python3 -c 'import os, stat, sys; print(format(stat.S_IMODE(os.stat(sys.argv[1]).st_mode), "o"))' "$HISTORY_FILE")"
 if [[ "$HISTORY_MODE" != "600" ]]; then
   echo "ERROR: history pull created $HISTORY_FILE with mode $HISTORY_MODE, expected 600." >&2
   exit 1
@@ -256,6 +277,73 @@ if [[ "$FINAL_VALUE" != "locked" ]]; then
   exit 1
 fi
 
+echo "Exercising force-unlock recovery of a stranded lock"
+rm -f "$LOCK_MARKER" "$LOCK_MARKER.pid"
+GH_TOFU_E2E_LOCK_MARKER="$LOCK_MARKER" \
+GH_TOFU_E2E_LOCK_SLEEP="60" \
+  "$GH_TOFU_BIN" -chdir="$WRITER" apply \
+    -auto-approve -input=false -no-color -var='value=stranded' \
+    >"$HOLDER_LOG" 2>&1 &
+HOLDER_PID=$!
+
+for _ in {1..60}; do
+  if [[ -f "$LOCK_MARKER" ]]; then
+    break
+  fi
+  if ! kill -0 "$HOLDER_PID" >/dev/null 2>&1; then
+    echo "ERROR: stranded-lock holder exited before reaching the hold point." >&2
+    tail -n 80 "$HOLDER_LOG" >&2 || true
+    exit 1
+  fi
+  sleep 0.5
+done
+if [[ ! -f "$LOCK_MARKER" ]]; then
+  echo "ERROR: timed out waiting for the stranded-lock holder." >&2
+  tail -n 80 "$HOLDER_LOG" >&2 || true
+  exit 1
+fi
+
+# SIGKILL skips the holder's normal Unlock, leaving its lock tag behind.
+kill -9 "$HOLDER_PID" >/dev/null 2>&1 || true
+wait "$HOLDER_PID" >/dev/null 2>&1 || true
+HOLDER_PID=""
+kill_sleeper
+
+set +e
+STALE_OUTPUT="$("$GH_TOFU_BIN" -chdir="$READER" plan \
+  -lock-timeout=0s -input=false -no-color -var='value=stranded' 2>&1)"
+STALE_STATUS=$?
+set -e
+if [[ "$STALE_STATUS" -eq 0 ]] || ! grep -qi "lock" <<<"$STALE_OUTPUT"; then
+  echo "ERROR: expected a lock diagnostic from the stranded lock." >&2
+  printf '%s\n' "$STALE_OUTPUT" >&2
+  exit 1
+fi
+
+LOCK_ID="$(printf '%s\n' "$STALE_OUTPUT" | sed -n 's/^[[:space:]]*ID:[[:space:]]*//p' | head -n1)"
+if [[ -z "$LOCK_ID" ]]; then
+  echo "ERROR: could not extract the lock ID from the diagnostic." >&2
+  printf '%s\n' "$STALE_OUTPUT" >&2
+  exit 1
+fi
+
+"$GH_TOFU_BIN" -chdir="$WRITER" force-unlock -force -no-color "$LOCK_ID" \
+  >"$WORK/force-unlock.log" 2>&1
+if ! grep -q "successfully unlocked" "$WORK/force-unlock.log"; then
+  echo "ERROR: force-unlock did not report success." >&2
+  cat "$WORK/force-unlock.log" >&2
+  exit 1
+fi
+
+"$GH_TOFU_BIN" -chdir="$WRITER" apply \
+  -auto-approve -input=false -no-color -var='value=recovered'
+
+RECOVERED_VALUE="$("$GH_TOFU_BIN" -chdir="$READER" output -raw value)"
+if [[ "$RECOVERED_VALUE" != "recovered" ]]; then
+  echo "ERROR: reader did not observe state written after force-unlock." >&2
+  exit 1
+fi
+
 echo "Exercising refusal to persist state after the lock lease expired"
 TTL_DIR="$WORK/ttl"
 mkdir -p "$TTL_DIR"
@@ -280,7 +368,15 @@ resource "terraform_data" "value" {
   }
 }
 HCL
-sed -i "s/__PORT__/$PORT/g" "$TTL_DIR/main.tf"
+python3 - "$TTL_DIR/main.tf" "$PORT" <<'PY'
+import sys
+
+path, port = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text.replace("__PORT__", port))
+PY
 
 export TF_BACKEND_ORAS_LOCK_TTL="1"
 "$GH_TOFU_BIN" -chdir="$TTL_DIR" init -input=false -no-color >/dev/null

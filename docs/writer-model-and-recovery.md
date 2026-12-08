@@ -1,7 +1,7 @@
 # Writer model and state recovery
 
 This document describes gh-tofu 1.13.x — the `oras` backend built on
-[oras-state](https://github.com/vmvarela/oras-state) `v0.6.0`. It states the
+[oras-state](https://github.com/vmvarela/oras-state) `v0.6.3`. It states the
 writer model the backend supports, how to serialize writers outside gh-tofu,
 and how to recover after lock or publication failures.
 
@@ -47,10 +47,10 @@ Nothing in OCI actually enforces this:
   verify and the write are separate operations, so another writer that takes
   over in between does not see the check. A process that lost its lock refuses
   to write (`refusing to write state`) instead of clobbering.
-- If a registry responds ambiguously while a mutable tag is published — the
-  response is lost or the tag resolves to a foreign manifest — the backend
-  fails closed. It never retries a publication blindly, because re-applying a
-  tag would overwrite whoever wrote last.
+- If a registry responds ambiguously while a mutable tag is published — for
+  example, the response is lost — the backend verifies the expected manifest
+  or returns an error. It never retries a publication blindly, because
+  re-applying a tag would overwrite whoever wrote last.
 - These are mitigations, not fencing.
 
 ## Lock lifetime: TTL and staleness
@@ -128,6 +128,8 @@ Quick reference:
 | `mutable OCI tag moved or ambiguous` | The write's outcome is unknown | Inspect remote state before doing anything |
 | `state published under "…", but publishing version tag "…" failed` | Partial: state publication succeeded, history publication failed | Read current state and audit history |
 | `Failed to save state` after apply, plus `errored.tfstate` in the working directory | State save failed, local snapshot kept | Follow the recovery steps, then push the snapshot if it is the newest |
+| `may remain locked under tag` until cleared | Lock acquisition published a lock tag but could not verify it and could not clean it up | Inspect the named lock tag to confirm the holder ID. Before using `tofu force-unlock <ID>`, confirm that no writer is active |
+| "manifest … is also tagged" or "alias manifests this operation cannot remove" (`ErrForeignAlias`) from `tofu workspace delete`, history retention or `oras purge` | Another tag in the registry points at a manifest the command would delete, so nothing was deleted | Remove or re-point that tag deliberately and re-run; do not delete by digest by hand |
 
 ### Stuck lock
 

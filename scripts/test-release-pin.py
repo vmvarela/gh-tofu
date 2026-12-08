@@ -100,8 +100,9 @@ def permissions(block):
     return values
 
 
-def step_block(job, marker):
-    start = next(i for i, line in enumerate(job) if line.strip() == marker)
+def step_block(job, marker, prefix=False):
+    match = (lambda text: text.startswith(marker)) if prefix else (lambda text: text == marker)
+    start = next(i for i, line in enumerate(job) if match(line.strip()))
     end = next((i for i in range(start + 1, len(job))
                 if job[i].strip() and indent(job[i]) <= indent(job[start])), len(job))
     return job[start:end]
@@ -246,10 +247,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.release = job_block('release')
 
     def test_source_checkouts_are_pinned_to_the_verified_commit(self):
-        verify = step_block(self.verify, '- uses: actions/checkout@v7')
+        verify = step_block(self.verify, '- uses: actions/checkout@', prefix=True)
         self.assertIn('ref: ${{ github.sha }}', [line.strip() for line in verify])
         for job in (self.build, self.release):
-            checkout = step_block(job, '- uses: actions/checkout@v7')
+            checkout = step_block(job, '- uses: actions/checkout@', prefix=True)
             self.assertIn('ref: ${{ needs.verify.outputs.source_sha }}',
                           [line.strip() for line in checkout])
 
@@ -265,13 +266,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_build_attests_each_packaged_executable_before_upload(self):
         attest = step_block(self.build, '- name: Attest packaged executable')
         stripped = [line.strip() for line in attest]
-        self.assertIn('uses: actions/attest@v4', stripped)
+        self.assertTrue(any(line.startswith('uses: actions/attest@') for line in stripped))
         self.assertIn('subject-path: artifacts/gh-tofu-*', stripped)
         text = '\n'.join(self.build)
-        self.assertLess(text.index('- name: Package'), text.index('uses: actions/attest@v4'))
-        self.assertLess(text.index('uses: actions/attest@v4'),
-                        text.index('uses: actions/upload-artifact@v7'))
-        self.assertEqual(text.count('uses: actions/attest@v4'), 1)
+        self.assertLess(text.index('- name: Package'), text.index('uses: actions/attest@'))
+        self.assertLess(text.index('uses: actions/attest@'),
+                        text.index('uses: actions/upload-artifact@'))
+        self.assertEqual(text.count('uses: actions/attest@'), 1)
         self.assertNotIn('continue-on-error', text)
         self.assertNotIn('always()', text)
 
@@ -279,7 +280,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         text = '\n'.join(self.release)
         self.assertIn('needs: [verify, build]', text)
         self.assertIn("needs.build.result == 'success'", text)
-        self.assertNotIn('uses: actions/attest@v4', text)
+        self.assertNotIn('uses: actions/attest@', text)
 
     def test_attestation_glob_covers_each_matrix_artifact_and_excludes_manifest(self):
         with tempfile.TemporaryDirectory() as work:

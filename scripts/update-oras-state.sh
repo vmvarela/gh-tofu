@@ -21,13 +21,8 @@ SRC="$WORK/opentofu"
 DEPS_PATCH="$WORK/deps.patch"
 NEW_PATCH="$WORK/backend.patch"
 
-PATCHES=(
-  "$ROOT/patches/backend.patch"
-  "$ROOT/patches/history.patch"
-  "$ROOT/patches/init-assistant.patch"
-  "$ROOT/patches/oras-purge.patch"
-  "$ROOT/patches/workspace-exists.patch"
-)
+# shellcheck source=scripts/patch-list.sh
+source "$ROOT/scripts/patch-list.sh"
 
 git clone --quiet --filter=blob:none https://github.com/opentofu/opentofu.git "$SRC"
 git -C "$SRC" checkout --quiet "$OPENTOFU_COMMIT"

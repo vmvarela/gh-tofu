@@ -1,0 +1,7 @@
+# Patches applied in this order to the pinned OpenTofu commit.
+# backend.patch must stay first: it creates the files the others modify.
+backend.patch
+history.patch
+init-assistant.patch
+oras-purge.patch
+workspace-exists.patch

@@ -7,7 +7,10 @@
 # run/attempt workspace is written or removed.
 #
 # GHCR package versions live under /orgs/<owner>/packages/<type>/<name>/versions/<id>.
-# This test never calls that API; cleanup goes through the CLI workspace command.
+# This test never calls that API to delete; cleanup goes through the CLI workspace command.
+# One oras purge dry run also goes through the CLI: it reads package-level metadata
+# and deletes nothing. When the package contains a lock tag that dry run is only
+# checked for its refusal, not for its report.
 set -euo pipefail
 
 if [[ "${GH_TOFU_GHCR_E2E:-}" != "1" ]]; then
@@ -45,7 +48,7 @@ TEST_WORKSPACE="gh-tofu-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 # Keep the test deterministic: no inherited workspace, backend overrides or logging.
 # Use the workflow-supplied GH_TOKEN path, not GITHUB_TOKEN or explicit credentials.
 unset GITHUB_TOKEN TF_WORKSPACE TF_LOG TF_LOG_PATH
-unset TF_CLI_ARGS TF_CLI_ARGS_init TF_CLI_ARGS_plan TF_CLI_ARGS_apply
+unset TF_CLI_ARGS TF_CLI_ARGS_init TF_CLI_ARGS_plan TF_CLI_ARGS_apply TF_CLI_ARGS_oras_purge
 unset TF_BACKEND_ORAS_LOCK_TTL TF_BACKEND_ORAS_MAX_STATE_SIZE
 unset TF_BACKEND_ORAS_RETRY_MAX TF_BACKEND_ORAS_RETRY_WAIT_MIN TF_BACKEND_ORAS_RETRY_WAIT_MAX
 unset TF_BACKEND_ORAS_RATE_LIMIT TF_BACKEND_ORAS_RATE_LIMIT_BURST
@@ -423,6 +426,25 @@ fi
 AFTER_VALUE="$(tofu_ws "$READER" output -raw value)"
 if [[ "$AFTER_VALUE" != "three" ]]; then
   fail "post-contention read did not observe the state written under lock."
+fi
+
+echo "Checking that a purge dry run reports without deleting"
+set +e
+tofu_ws "$READER" oras purge >"$WORK/purge-dry-run.log" 2>&1
+PURGE_STATUS=$?
+set -e
+if [[ "$PURGE_STATUS" -ne 0 ]]; then
+  if ! grep -q "live lock tag" "$WORK/purge-dry-run.log"; then
+    fail "oras purge dry run failed without reporting a lock tag in the package (exit $PURGE_STATUS)."
+  fi
+  # The package contains a lock tag (live or stale): the library refuses when
+  # any lock tag is not an unlock marker, including a stale lock left by a
+  # hard-killed run (lock_ttl = 0 never expires it). The refusal is the
+  # documented behaviour, so the check passes; the purge report is not checked
+  # in this case.
+  echo "Purge dry run refused as expected: the package contains a lock tag (live or stale); the purge report was not checked."
+elif ! grep -q "Dry run: nothing was deleted" "$WORK/purge-dry-run.log"; then
+  fail "oras purge dry run did not print its report banner."
 fi
 
 echo "All lifecycle checks passed; deleting the run-owned workspace"
