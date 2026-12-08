@@ -48,7 +48,7 @@ TEST_WORKSPACE="gh-tofu-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 # Keep the test deterministic: no inherited workspace, backend overrides or logging.
 # Use the workflow-supplied GH_TOKEN path, not GITHUB_TOKEN or explicit credentials.
 unset GITHUB_TOKEN TF_WORKSPACE TF_LOG TF_LOG_PATH
-unset TF_CLI_ARGS TF_CLI_ARGS_init TF_CLI_ARGS_plan TF_CLI_ARGS_apply
+unset TF_CLI_ARGS TF_CLI_ARGS_init TF_CLI_ARGS_plan TF_CLI_ARGS_apply TF_CLI_ARGS_oras_purge
 unset TF_BACKEND_ORAS_LOCK_TTL TF_BACKEND_ORAS_MAX_STATE_SIZE
 unset TF_BACKEND_ORAS_RETRY_MAX TF_BACKEND_ORAS_RETRY_WAIT_MIN TF_BACKEND_ORAS_RETRY_WAIT_MAX
 unset TF_BACKEND_ORAS_RATE_LIMIT TF_BACKEND_ORAS_RATE_LIMIT_BURST

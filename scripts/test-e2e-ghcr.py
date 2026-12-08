@@ -104,6 +104,10 @@ case "$*" in
   *"workspace list"*) printf '* gh-tofu-e2e-anchor\\n'; exit 0 ;;
   *"workspace delete"*) exit 0 ;;
   *"oras purge"*)
+    if [ -n "${TF_CLI_ARGS_oras_purge:-}" ]; then
+      printf 'INHERITED_PURGE_ARGS\\n' >> "$FAKE_LOG"
+      exit 99
+    fi
     case "${FAKE_PURGE_MODE:-banner}" in
       lock) printf 'Error: repository has a live lock tag "stlock-x"; unlock or retire it before purging\\n' >&2; exit 1 ;;
       other) printf 'Error: unexpected registry failure\\n' >&2; exit 1 ;;
@@ -489,7 +493,9 @@ class GhcrScriptTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 for stale in (self.work / 'history', self.work / 'value', self.log):
                     stale.unlink(missing_ok=True)
-                result = self.run_script(FAKE_PURGE_MODE=mode, **overrides)
+                result = self.run_script(
+                    TF_CLI_ARGS_oras_purge='-apply',
+                    FAKE_PURGE_MODE=mode, **overrides)
                 output = {'stdout': result.stdout, 'stderr': result.stderr}
                 self.assertEqual(result.returncode, status, output)
                 self.assertIn(needle, output[stream])
