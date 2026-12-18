@@ -36,7 +36,15 @@ a time.
   commit on `<ref>`; lock acquire/release are commits on the lock branch.
   There is no history pruning: `git log` is the audit trail, and oversized
   states stay in the repository. `max_state_size` (default 256 MiB) exists to
-  stop accidents. Commits are unsigned.
+  stop accidents. Commits are unsigned. Deleting a workspace removes the
+  current file only — older blobs stay in history, so delete is not a purge
+  of secrets.
+- **History versions are commits.** `tofu history list` walks first-parent
+  from the tip and counts one version per commit where the workspace blob
+  exists and changed. `Digest` is the stable commit hash; `Version` is a
+  positional ordinal (1 = oldest) that renumbers if history is rewritten.
+  Listing fetches the full ref history (Depth 0), which costs noticeable
+  memory/time on large state repositories.
 
 ## Locks
 
@@ -76,7 +84,7 @@ serial regression.
 - **Corrupt or hand-edited state file**: fix it in a normal commit; the tip
   blob is the state. To roll back, `git revert` the bad commit (or check out
   an older `<workspace>.tfstate` blob into a new commit) — there is no
-  `history restore` command for this backend.
+  `history restore` command for this backend; `tofu history show` only reads.
 - **Lock branch left behind after workspace deletion**: harmless; it contains
   no `.lock` file and is reused by the next lock.
 

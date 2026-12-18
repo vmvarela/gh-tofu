@@ -214,8 +214,9 @@ gh-tofu also ships a native `git` backend that stores state as files in a Git
 repository, one commit per write. It is a port of the storage and locking core of
 [terraform-backend-git](https://github.com/plumber-cd/terraform-backend-git)
 (Apache-2.0), without its HTTP daemon: there is no server to run, and state
-encryption is left to OpenTofu's native `encryption` block. Every
-`tofu history` equivalent is plain `git log` on the state ref.
+encryption is left to OpenTofu's native `encryption` block. State history is
+the commit history of the state ref: `tofu history list` / `tofu history show`
+work through the same generic `statemgr.History` interface as ORAS.
 
 ```hcl
 terraform {
@@ -263,10 +264,22 @@ state ref or on `locks/*`. See
 [Git writer model and recovery](docs/writer-model-and-recovery-git.md) for the
 full model, including migrating state from the terraform-backend-git daemon.
 
-The first-run `init` assistant currently offers only the ORAS backend; write
-a `git` backend block by hand as above. The state repository must already
-exist — unlike GHCR, GitHub does not create it on first push
-(`gh repo create <owner>/<name>-tfstate --private`).
+The first-run `init` assistant offers a choice between the ORAS and git
+backends. For a `github.com` origin it suggests
+`github.com/<owner>/<repo>-tfstate` (preserving the origin's HTTPS/SSH form)
+and, in a submodule, puts the module prefix in the generated `state`
+attribute. The state repository must already exist — unlike GHCR, GitHub does
+not create it on first push; the prompt includes the
+`gh repo create <owner>/<name>-tfstate --private` hint.
+
+A git history version is a commit on the state ref where the workspace's
+state file exists and changed (walked first-parent from the tip). In
+`tofu history` output, `Digest` is the stable commit hash, while `Version`
+is a positional ordinal (1 = oldest) that renumbers if history is rewritten.
+Listing history fetches the full ref history (Depth 0), which is noticeable
+on large state repositories. Deleting a workspace removes its state file but
+does not purge history: old blobs stay reachable in `git log` until the
+repository history is rewritten.
 
 ## State history
 

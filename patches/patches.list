@@ -7,3 +7,4 @@ oras-purge.patch
 workspace-exists.patch
 git-backend.patch
 git-history.patch
+git-init-assistant.patch
