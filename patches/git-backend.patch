@@ -20,10 +20,10 @@ index fb4c99d69..c73198454 100644
  		"kubernetes": func(enc encryption.StateEncryption) backend.Backend { return backendKubernetes.New(enc) },
 diff --git a/internal/backend/remote-state/git/auth.go b/internal/backend/remote-state/git/auth.go
 new file mode 100644
-index 000000000..a5a542e60
+index 000000000..3aba71a99
 --- /dev/null
 +++ b/internal/backend/remote-state/git/auth.go
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,180 @@
 +package git
 +
 +import (
@@ -39,6 +39,7 @@ index 000000000..a5a542e60
 +	"github.com/go-git/go-git/v5/plumbing/transport"
 +	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 +	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
++	sshagent "github.com/xanzy/ssh-agent"
 +	"golang.org/x/crypto/ssh"
 +)
 +
@@ -141,15 +142,33 @@ index 000000000..a5a542e60
 +	if user == "" {
 +		user = "git"
 +	}
++	agentNote := "SSH_AUTH_SOCK is not set"
 +	if os.Getenv("SSH_AUTH_SOCK") != "" {
-+		auth, err := gitssh.NewSSHAgentAuth(user)
++		agentClient, conn, err := sshagent.New()
 +		if err != nil {
-+			return nil, fmt.Errorf("using SSH agent: %w", err)
++			agentNote = fmt.Sprintf("SSH agent unavailable: %v", err)
++		} else {
++			// Bound the inspection so a hung agent cannot hang the command.
++			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
++			keys, listErr := agentClient.List()
++			conn.Close()
++			switch {
++			case listErr != nil:
++				agentNote = fmt.Sprintf("SSH agent could not list identities: %v", listErr)
++			case len(keys) == 0:
++				agentNote = "SSH agent has no identities"
++			default:
++				auth, err := gitssh.NewSSHAgentAuth(user)
++				if err != nil {
++					agentNote = fmt.Sprintf("SSH agent auth unavailable: %v", err)
++					break
++				}
++				if insecureHostKey {
++					auth.HostKeyCallback = ssh.InsecureIgnoreHostKey()
++				}
++				return auth, nil
++			}
 +		}
-+		if insecureHostKey {
-+			auth.HostKeyCallback = ssh.InsecureIgnoreHostKey()
-+		}
-+		return auth, nil
 +	}
 +	keyPath := strings.TrimSpace(os.Getenv("SSH_PRIVATE_KEY"))
 +	if keyPath == "" {
@@ -165,7 +184,7 @@ index 000000000..a5a542e60
 +		}
 +	}
 +	if keyPath == "" {
-+		return nil, fmt.Errorf("no SSH authentication method available: set SSH_AUTH_SOCK or SSH_PRIVATE_KEY")
++		return nil, fmt.Errorf("no SSH authentication method available: %s and no private key found (set SSH_PRIVATE_KEY or ~/.ssh/id_rsa)", agentNote)
 +	}
 +	pemBytes, err := os.ReadFile(keyPath)
 +	if err != nil {
@@ -573,17 +592,26 @@ index 000000000..cfeac2ef1
 +var _ backend.WorkspaceExistence = (*Backend)(nil)
 diff --git a/internal/backend/remote-state/git/backend_test.go b/internal/backend/remote-state/git/backend_test.go
 new file mode 100644
-index 000000000..98069201f
+index 000000000..14e4fbb50
 --- /dev/null
 +++ b/internal/backend/remote-state/git/backend_test.go
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,180 @@
 +package git
 +
 +import (
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/pem"
 +	"errors"
++	"net"
++	"os"
++	"path/filepath"
 +	"testing"
 +
 +	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
++	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
++	"golang.org/x/crypto/ssh"
++	"golang.org/x/crypto/ssh/agent"
 +
 +	"github.com/opentofu/opentofu/internal/backend"
 +	"github.com/opentofu/opentofu/internal/encryption"
@@ -696,6 +724,57 @@ index 000000000..98069201f
 +			t.Fatalf("authenticate local = %v, %v; want nil, nil", auth, err)
 +		}
 +	})
++}
++
++func TestAuthenticateSSHFallsBackFromEmptyAgent(t *testing.T) {
++	dir, err := os.MkdirTemp("", "tfgit-agent-")
++	if err != nil {
++		t.Fatalf("creating temp dir: %v", err)
++	}
++	defer os.RemoveAll(dir)
++	sock := filepath.Join(dir, "agent.sock")
++	listener, err := net.Listen("unix", sock)
++	if err != nil {
++		t.Fatalf("listening on agent socket: %v", err)
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		conn, err := listener.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		_ = agent.ServeAgent(agent.NewKeyring(), conn)
++	}()
++	defer func() {
++		listener.Close()
++		<-done
++	}()
++
++	_, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatalf("generating key: %v", err)
++	}
++	block, err := ssh.MarshalPrivateKey(priv, "")
++	if err != nil {
++		t.Fatalf("marshaling key: %v", err)
++	}
++	keyPath := filepath.Join(dir, "id_ed25519")
++	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0600); err != nil {
++		t.Fatalf("writing key: %v", err)
++	}
++	t.Setenv("SSH_AUTH_SOCK", sock)
++	t.Setenv("SSH_PRIVATE_KEY", keyPath)
++
++	auth, err := authenticateSSH(repoInfo{kind: repoSSH, user: "git"}, false)
++	if err != nil {
++		t.Fatalf("authenticateSSH: %v", err)
++	}
++	keys, ok := auth.(*gitssh.PublicKeys)
++	if !ok || keys.Signer == nil {
++		t.Fatalf("auth = %T, want *gitssh.PublicKeys with a signer", auth)
++	}
 +}
 diff --git a/internal/backend/remote-state/git/client.go b/internal/backend/remote-state/git/client.go
 new file mode 100644
