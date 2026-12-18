@@ -1,0 +1,651 @@
+diff --git a/internal/backend/remote-state/git/assistant.go b/internal/backend/remote-state/git/assistant.go
+new file mode 100644
+index 000000000..fb7bc28ec
+--- /dev/null
++++ b/internal/backend/remote-state/git/assistant.go
+@@ -0,0 +1,89 @@
++package git
++
++import (
++	"fmt"
++	"net/url"
++	"strings"
++)
++
++// InferRepository derives a separate state repository from a GitHub origin URL,
++// preserving the origin's transport form.
++func InferRepository(origin string) (string, error) {
++	origin = strings.TrimSpace(origin)
++	if origin == "" {
++		return "", fmt.Errorf("origin URL is empty")
++	}
++
++	if strings.HasPrefix(origin, "git@") {
++		rest := strings.TrimPrefix(origin, "git@")
++		index := strings.IndexByte(rest, ':')
++		if index < 0 {
++			return "", fmt.Errorf("origin %q is not a supported GitHub URL", origin)
++		}
++		host, repositoryPath := rest[:index], rest[index+1:]
++		if !strings.EqualFold(host, "github.com") {
++			return "", fmt.Errorf("origin %q is not hosted on github.com", origin)
++		}
++		owner, name, err := splitRepositoryPath(repositoryPath)
++		if err != nil {
++			return "", fmt.Errorf("origin %q is not a supported GitHub URL: %w", origin, err)
++		}
++		return validateSuggestion(fmt.Sprintf("git@github.com:%s/%s-tfstate.git", owner, name))
++	}
++
++	parsed, err := url.Parse(origin)
++	if err != nil {
++		return "", fmt.Errorf("invalid origin URL %q: %w", origin, err)
++	}
++	switch parsed.Scheme {
++	case "https":
++		if parsed.User != nil {
++			return "", fmt.Errorf("origin %q must not embed credentials", origin)
++		}
++	case "ssh":
++		if parsed.User == nil || parsed.User.Username() != "git" {
++			return "", fmt.Errorf("origin %q must use the git SSH user", origin)
++		}
++	default:
++		return "", fmt.Errorf("origin %q must use https or ssh", origin)
++	}
++	if !strings.EqualFold(parsed.Hostname(), "github.com") {
++		return "", fmt.Errorf("origin %q is not hosted on github.com", origin)
++	}
++
++	hadGitSuffix := strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), ".git")
++	owner, name, err := splitRepositoryPath(parsed.Path)
++	if err != nil {
++		return "", fmt.Errorf("origin %q is not a supported GitHub URL: %w", origin, err)
++	}
++	if parsed.Scheme == "ssh" {
++		return validateSuggestion(fmt.Sprintf("git@github.com:%s/%s-tfstate.git", owner, name))
++	}
++	suffix := ""
++	if hadGitSuffix {
++		suffix = ".git"
++	}
++	return validateSuggestion(fmt.Sprintf("https://github.com/%s/%s-tfstate%s", owner, name, suffix))
++}
++
++func splitRepositoryPath(repositoryPath string) (string, string, error) {
++	repositoryPath = strings.Trim(strings.TrimSuffix(strings.Trim(repositoryPath, "/"), ".git"), "/")
++	parts := strings.Split(repositoryPath, "/")
++	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
++		return "", "", fmt.Errorf("expected <owner>/<repository>")
++	}
++	return parts[0], parts[1], nil
++}
++
++func validateSuggestion(repository string) (string, error) {
++	if err := ValidateRepository(repository); err != nil {
++		return "", err
++	}
++	return repository, nil
++}
++
++// ValidateRepository reports whether raw is accepted by the git backend.
++func ValidateRepository(raw string) error {
++	_, err := parseRepository(raw)
++	return err
++}
+diff --git a/internal/backend/remote-state/git/assistant_test.go b/internal/backend/remote-state/git/assistant_test.go
+new file mode 100644
+index 000000000..d97cd5fcd
+--- /dev/null
++++ b/internal/backend/remote-state/git/assistant_test.go
+@@ -0,0 +1,53 @@
++package git
++
++import "testing"
++
++func TestInferRepository(t *testing.T) {
++	tests := []struct {
++		name    string
++		origin  string
++		want    string
++		wantErr bool
++	}{
++		{"https", "https://github.com/Org/Repo", "https://github.com/Org/Repo-tfstate", false},
++		{"https with git suffix", "https://github.com/Org/Repo.git", "https://github.com/Org/Repo-tfstate.git", false},
++		{"https trailing slash", "https://github.com/org/repo.git/", "https://github.com/org/repo-tfstate.git", false},
++		{"ssh url", "ssh://git@github.com/org/repo.git", "git@github.com:org/repo-tfstate.git", false},
++		{"scp style", "git@github.com:org/repo.git", "git@github.com:org/repo-tfstate.git", false},
++		{"scp style without suffix", "git@github.com:org/repo", "git@github.com:org/repo-tfstate.git", false},
++		{"enterprise host", "git@github.example.com:org/repo.git", "", true},
++		{"https lookalike host", "https://github.com.example.com/org/repo.git", "", true},
++		{"https credentials", "https://user@github.com/org/repo.git", "", true},
++		{"extra path", "https://github.com/org/repo/tree/main", "", true},
++		{"empty origin", "", "", true},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := InferRepository(tc.origin)
++			if (err != nil) != tc.wantErr || got != tc.want {
++				t.Fatalf("InferRepository(%q) = %q, %v; want %q, error=%v", tc.origin, got, err, tc.want, tc.wantErr)
++			}
++		})
++	}
++}
++
++func TestValidateRepository(t *testing.T) {
++	tests := []struct {
++		name    string
++		raw     string
++		wantErr bool
++	}{
++		{"https", "https://github.com/org/repo-tfstate", false},
++		{"scp style", "git@github.com:org/repo-tfstate.git", false},
++		{"local path", "state-repo", false},
++		{"embedded credentials", "https://user:token@github.com/org/repo", true},
++		{"empty", "", true},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			if err := ValidateRepository(tc.raw); (err != nil) != tc.wantErr {
++				t.Fatalf("ValidateRepository(%q) = %v, want error=%v", tc.raw, err, tc.wantErr)
++			}
++		})
++	}
++}
+diff --git a/internal/command/init.go b/internal/command/init.go
+index aabf0db3e..a7b94a862 100644
+--- a/internal/command/init.go
++++ b/internal/command/init.go
+@@ -56,7 +56,7 @@ This command is always safe to run multiple times. Though subsequent runs may gi
+ 
+ 	args := arguments.BindInit(&cmd.CommandLine)
+ 	cmd.Run = func(meta Meta) int {
+-		c := InitCommand{meta}
++		c := InitCommand{Meta: meta}
+ 		view := views.NewInit(args.View, meta.View)
+ 		view.Diagnostics(c.platformSupportWarnings())
+ 		return c.Execute(args, view)
+@@ -69,6 +69,9 @@ This command is always safe to run multiple times. Though subsequent runs may gi
+ // module and clones it to the working directory.
+ type InitCommand struct {
+ 	Meta
++
++	generatedBackend     string
++	generatedBackendHint string
+ }
+ 
+ func (c *InitCommand) Run(rawArgs []string) int {
+@@ -80,7 +83,7 @@ func (c InitCommand) Execute(args *arguments.Init, view views.Init) (code int) {
+ 	// immediately after setup, can leave a generated file without a warning.
+ 	var generatedORASConfig string
+ 	defer func() {
+-		emitGeneratedORASConfigWarning(view, generatedORASConfig, code)
++		emitGeneratedBackendConfigWarning(view, generatedORASConfig, c.generatedBackend, c.generatedBackendHint, code)
+ 	}()
+ 
+ 	ctx := c.CommandContext()
+diff --git a/internal/command/init_git_assistant.go b/internal/command/init_git_assistant.go
+new file mode 100644
+index 000000000..d5a8d2adb
+--- /dev/null
++++ b/internal/command/init_git_assistant.go
+@@ -0,0 +1,79 @@
++package command
++
++import (
++	"context"
++	"fmt"
++	"strings"
++
++	backendGit "github.com/opentofu/opentofu/internal/backend/remote-state/git"
++	"github.com/opentofu/opentofu/internal/tfdiags"
++	"github.com/opentofu/opentofu/internal/tofu"
++)
++
++func (c *InitCommand) setupGitRepository(ctx context.Context, dir, prefix, inferred string) (string, tfdiags.Diagnostics) {
++	var diags tfdiags.Diagnostics
++	repository, err := c.UIInput().Input(ctx, gitRepositoryPrompt(inferred))
++	if err != nil {
++		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Failed to read the Git repository", err.Error()))
++		return "", diags
++	}
++	repository = strings.TrimSpace(repository)
++	if repository == "" {
++		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Invalid Git repository",
++			"No repository was entered. Enter a git repository URL or path."))
++		return "", diags
++	}
++	if err := backendGit.ValidateRepository(repository); err != nil {
++		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Invalid Git repository",
++			fmt.Sprintf("%q is not a valid Git repository: %s", repository, err)))
++		return "", diags
++	}
++
++	path, err := writeGitBackendConfig(dir, repository, prefix)
++	if err != nil {
++		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Could not write the Git backend configuration", err.Error()))
++		return "", diags
++	}
++	c.generatedBackendHint = gitRepoCreateHint(repository)
++	return path, diags
++}
++
++func gitRepositoryPrompt(inferred string) *tofu.InputOpts {
++	description := "Enter a Git repository URL or path.\nCreate it first with:\ngh repo create <owner>/<name>-tfstate --private"
++	if inferred != "" {
++		description = fmt.Sprintf("Press Enter to accept the suggested repository, or edit it.\nCreate it first with:\n%s", gitRepoCreateHint(inferred))
++	}
++	return &tofu.InputOpts{
++		Id:          "git-backend-repository",
++		Query:       "Git backend repository",
++		Description: description,
++		Default:     inferred,
++	}
++}
++
++func gitRepoCreateHint(repository string) string {
++	repository = strings.TrimSpace(repository)
++	path := strings.Trim(strings.TrimSuffix(strings.Trim(repository, "/"), ".git"), "/")
++	switch {
++	case strings.HasPrefix(path, "https://github.com/"):
++		path = strings.TrimPrefix(path, "https://github.com/")
++	case strings.HasPrefix(path, "git@github.com:"):
++		path = strings.TrimPrefix(path, "git@github.com:")
++	default:
++		return ""
++	}
++	parts := strings.Split(path, "/")
++	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
++		return ""
++	}
++	return fmt.Sprintf("gh repo create %s/%s --private", parts[0], parts[1])
++}
++
++func writeGitBackendConfig(dir, repository, prefix string) (string, error) {
++	body := fmt.Sprintf("terraform {\n  backend \"git\" {\n    repository = %q\n", repository)
++	if prefix != "" {
++		body += fmt.Sprintf("    state      = %q\n", prefix)
++	}
++	body += "  }\n}\n"
++	return writeBackendConfig(dir, body)
++}
+diff --git a/internal/command/init_git_assistant_test.go b/internal/command/init_git_assistant_test.go
+new file mode 100644
+index 000000000..84c3a9a6a
+--- /dev/null
++++ b/internal/command/init_git_assistant_test.go
+@@ -0,0 +1,193 @@
++package command
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/opentofu/opentofu/internal/command/workdir"
++	"github.com/opentofu/opentofu/internal/configs"
++)
++
++func TestGitRepositoryPrompt(t *testing.T) {
++	inferred := gitRepositoryPrompt("https://github.com/org/repo-tfstate")
++	if inferred.Id != "git-backend-repository" || inferred.Default != "https://github.com/org/repo-tfstate" ||
++		!strings.Contains(inferred.Description, "Press Enter") ||
++		!strings.Contains(inferred.Description, "gh repo create org/repo-tfstate --private") {
++		t.Fatalf("unexpected inferred prompt: %#v", inferred)
++	}
++	generic := gitRepositoryPrompt("")
++	if generic.Default != "" || strings.Contains(generic.Description, "Press Enter") ||
++		!strings.Contains(generic.Description, "gh repo create <owner>/<name>-tfstate --private") {
++		t.Fatalf("unexpected generic prompt: %#v", generic)
++	}
++}
++
++func TestMaybeSetupGitBackend(t *testing.T) {
++	validRepository := "https://github.com/org/repo-tfstate"
++	tests := []struct {
++		name        string
++		origin      string
++		subdir      string
++		answers     map[string]string
++		wantPath    string
++		wantErr     string
++		wantContent []string
++	}{
++		{
++			name:   "https origin",
++			origin: "https://github.com/org/repo.git",
++			answers: map[string]string{
++				"oras-backend-setup":     "yes",
++				"backend-choice":         "git",
++				"git-backend-repository": validRepository,
++			},
++			wantPath: "backend.tf",
++			wantContent: []string{
++				`backend "git"`,
++				`repository = "https://github.com/org/repo-tfstate"`,
++			},
++		},
++		{
++			name:   "module subdirectory sets state prefix",
++			origin: "https://github.com/org/repo.git",
++			subdir: "modules/network",
++			answers: map[string]string{
++				"oras-backend-setup":     "yes",
++				"backend-choice":         "git",
++				"git-backend-repository": validRepository,
++			},
++			wantPath: "backend.tf",
++			wantContent: []string{
++				`repository = "https://github.com/org/repo-tfstate"`,
++				`state      = "modules/network"`,
++			},
++		},
++		{
++			name:   "ssh origin suggestion form",
++			origin: "git@github.com:org/repo.git",
++			answers: map[string]string{
++				"oras-backend-setup":     "yes",
++				"backend-choice":         "git",
++				"git-backend-repository": "git@github.com:org/repo-tfstate.git",
++			},
++			wantPath: "backend.tf",
++			wantContent: []string{
++				`repository = "git@github.com:org/repo-tfstate.git"`,
++			},
++		},
++		{
++			name:   "invalid choice",
++			origin: "https://github.com/org/repo.git",
++			answers: map[string]string{
++				"oras-backend-setup": "yes",
++				"backend-choice":     "azure",
++			},
++			wantErr: "oras or git",
++		},
++		{
++			name:   "invalid repository",
++			origin: "https://github.com/org/repo.git",
++			answers: map[string]string{
++				"oras-backend-setup":     "yes",
++				"backend-choice":         "git",
++				"git-backend-repository": "https://user:token@github.com/org/repo-tfstate",
++			},
++			wantErr: "credentials",
++		},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			root := t.TempDir()
++			runGit(t, root, "init", "-q")
++			if tc.origin != "" {
++				runGit(t, root, "remote", "add", "origin", tc.origin)
++			}
++			workDir := root
++			if tc.subdir != "" {
++				workDir = filepath.Join(root, tc.subdir)
++				if err := os.MkdirAll(workDir, 0o755); err != nil {
++					t.Fatal(err)
++				}
++			}
++			writeTestFile(t, filepath.Join(workDir, "main.tf"), "terraform {}\n")
++			t.Chdir(workDir)
++
++			view, done := testView(t)
++			defer done(t)
++			cleanup := testInputMap(t, tc.answers)
++			defer cleanup()
++
++			c := &InitCommand{Meta: Meta{WorkingDir: workdir.NewDir("."), View: view}}
++			path, diags := c.maybeSetupORASBackend(context.Background(), ".", &configs.Module{})
++			if tc.wantErr != "" {
++				if path != "" || !diags.HasErrors() || !strings.Contains(diags.Err().Error(), tc.wantErr) {
++					t.Fatalf("setup returned path %q and diagnostics %s", path, diags.Err())
++				}
++				if _, err := os.Stat(filepath.Join(workDir, "backend.tf")); !os.IsNotExist(err) {
++					t.Fatalf("backend.tf was created on error: %v", err)
++				}
++				return
++			}
++			if path != tc.wantPath || diags.HasErrors() {
++				t.Fatalf("setup returned path %q and diagnostics %s", path, diags.Err())
++			}
++			content, err := os.ReadFile(filepath.Join(workDir, path))
++			if err != nil {
++				t.Fatal(err)
++			}
++			for _, want := range tc.wantContent {
++				if !strings.Contains(string(content), want) {
++					t.Fatalf("generated config %q does not contain %q", content, want)
++				}
++			}
++			if tc.subdir == "" && strings.Contains(string(content), "state      =") {
++				t.Fatalf("generated config has a state attribute without a module prefix: %s", content)
++			}
++			mod, loadDiags := c.loadSingleModuleWithTests(context.Background(), ".", "tests")
++			if loadDiags.HasErrors() {
++				t.Fatalf("generated config did not load: %s", loadDiags.Err())
++			}
++			if mod.Backend == nil || mod.Backend.Type != "git" {
++				t.Fatalf("generated config was not parsed as the git backend: %#v", mod.Backend)
++			}
++		})
++	}
++}
++
++func TestMaybeSetupGitBackendSkipsShadowedTfFile(t *testing.T) {
++	dir := t.TempDir()
++	runGit(t, dir, "init", "-q")
++	runGit(t, dir, "remote", "add", "origin", "https://github.com/org/repo.git")
++	writeTestFile(t, filepath.Join(dir, "main.tf"), "terraform {}\n")
++	writeTestFile(t, filepath.Join(dir, "backend.tofu"), "terraform {}\n")
++	t.Chdir(dir)
++
++	view, done := testView(t)
++	defer done(t)
++	cleanup := testInputMap(t, map[string]string{
++		"oras-backend-setup":     "yes",
++		"backend-choice":         "git",
++		"git-backend-repository": "https://github.com/org/repo-tfstate",
++	})
++	defer cleanup()
++
++	c := &InitCommand{Meta: Meta{WorkingDir: workdir.NewDir("."), View: view}}
++	path, diags := c.maybeSetupORASBackend(context.Background(), ".", &configs.Module{})
++	if path != "backend.gh-tofu.tf" || diags.HasErrors() {
++		t.Fatalf("setup returned path %q and diagnostics %s", path, diags.Err())
++	}
++	if _, err := os.Stat(filepath.Join(dir, "backend.tf")); !os.IsNotExist(err) {
++		t.Fatalf("shadowed backend.tf was created: %v", err)
++	}
++
++	mod, loadDiags := c.loadSingleModuleWithTests(context.Background(), ".", "tests")
++	if loadDiags.HasErrors() {
++		t.Fatalf("generated config did not load: %s", loadDiags.Err())
++	}
++	if mod.Backend == nil || mod.Backend.Type != "git" {
++		t.Fatalf("generated config was not parsed as the git backend: %#v", mod.Backend)
++	}
++}
+diff --git a/internal/command/init_oras_assistant.go b/internal/command/init_oras_assistant.go
+index b20b689de..9827ad26b 100644
+--- a/internal/command/init_oras_assistant.go
++++ b/internal/command/init_oras_assistant.go
+@@ -10,6 +10,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 
++	backendGit "github.com/opentofu/opentofu/internal/backend/remote-state/git"
+ 	backendORAS "github.com/opentofu/opentofu/internal/backend/remote-state/oras"
+ 	"github.com/opentofu/opentofu/internal/command/arguments"
+ 	"github.com/opentofu/opentofu/internal/command/views"
+@@ -18,7 +19,7 @@ import (
+ 	"github.com/opentofu/opentofu/internal/tofu"
+ )
+ 
+-// orasSetupAllowed reports whether the first-run ORAS backend assistant may
++// orasSetupAllowed reports whether the first-run gh-tofu backend assistant may
+ // run. It is limited to human interactive init calls and skips every case where
+ // prompting or writing a configuration file would be surprising.
+ func orasSetupAllowed(args *arguments.Init, input, stdinPiped, automation bool) bool {
+@@ -29,32 +30,34 @@ func orasSetupAllowed(args *arguments.Init, input, stdinPiped, automation bool)
+ 		!args.Backend.ForceInitCopy
+ }
+ 
+-// maybeSetupORASBackend offers the ORAS backend when the root module has no
+-// backend or cloud block. It returns the path of a generated configuration file,
+-// or an empty string when the user declined.
++// maybeSetupORASBackend offers the gh-tofu backend (ORAS or git) when the root
++// module has no backend or cloud block. It returns the path of a generated
++// configuration file, or an empty string when the user declined.
+ func (c *InitCommand) maybeSetupORASBackend(ctx context.Context, dir string, root *configs.Module) (string, tfdiags.Diagnostics) {
+ 	var diags tfdiags.Diagnostics
+ 	if root.Backend != nil || root.CloudConfig != nil {
+ 		return "", diags
+ 	}
+ 
+-	inferred := ""
++	inferredORAS := ""
++	inferredGit := ""
++	prefix := ""
+ 	if origin, ok := gitRemoteOrigin(ctx, dir); ok {
+-		prefix := ""
+ 		if value, ok := gitModulePrefix(ctx, dir); ok {
+-			prefix = value
++			prefix = strings.Trim(value, "/")
+ 		}
+-		inferred, _ = backendORAS.InferRepository(origin, prefix)
++		inferredORAS, _ = backendORAS.InferRepository(origin, prefix)
++		inferredGit, _ = backendGit.InferRepository(origin)
+ 	}
+ 
+ 	answer, err := c.UIInput().Input(ctx, &tofu.InputOpts{
+ 		Id:          "oras-backend-setup",
+-		Query:       "Set up the gh-tofu ORAS backend?",
+-		Description: "No backend is configured. gh-tofu can store state in GitHub Container Registry (GHCR).\n\nOpenTofu migrates any existing local state with its normal confirmation prompt.",
++		Query:       "Set up a gh-tofu backend?",
++		Description: "No backend is configured. gh-tofu can store state in GitHub Container Registry (GHCR) or a Git repository.\n\nOpenTofu migrates any existing local state with its normal confirmation prompt.",
+ 		Default:     "no",
+ 	})
+ 	if err != nil {
+-		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Failed to read the ORAS backend setup answer", err.Error()))
++		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Failed to read the backend setup answer", err.Error()))
+ 		return "", diags
+ 	}
+ 	switch strings.ToLower(strings.TrimSpace(answer)) {
+@@ -63,6 +66,32 @@ func (c *InitCommand) maybeSetupORASBackend(ctx context.Context, dir string, roo
+ 		return "", diags
+ 	}
+ 
++	choice, err := c.UIInput().Input(ctx, &tofu.InputOpts{
++		Id:      "backend-choice",
++		Query:   "Backend to use (oras or git) [oras]:",
++		Default: "oras",
++	})
++	if err != nil {
++		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Failed to read the backend choice", err.Error()))
++		return "", diags
++	}
++	switch strings.ToLower(strings.TrimSpace(choice)) {
++	case "", "oras":
++		c.generatedBackend = "oras"
++		c.generatedBackendHint = ""
++		return c.setupORASRepository(ctx, dir, inferredORAS)
++	case "git":
++		c.generatedBackend = "git"
++		return c.setupGitRepository(ctx, dir, prefix, inferredGit)
++	default:
++		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Invalid backend choice",
++			fmt.Sprintf("%q is not a supported backend. Enter oras or git.", choice)))
++		return "", diags
++	}
++}
++
++func (c *InitCommand) setupORASRepository(ctx context.Context, dir, inferred string) (string, tfdiags.Diagnostics) {
++	var diags tfdiags.Diagnostics
+ 	location, err := c.UIInput().Input(ctx, orasRepositoryPrompt(inferred))
+ 	if err != nil {
+ 		diags = diags.Append(tfdiags.Sourceless(tfdiags.Error, "Failed to read the ORAS repository", err.Error()))
+@@ -101,9 +130,15 @@ func orasRepositoryPrompt(inferred string) *tofu.InputOpts {
+ 	}
+ }
+ 
+-// writeORASBackendConfig creates a new backend configuration file without
++// writeORASBackendConfig creates a new ORAS backend configuration file without
+ // overwriting any existing file, trying deterministic names in order.
+ func writeORASBackendConfig(dir, repository string) (string, error) {
++	return writeBackendConfig(dir, fmt.Sprintf("terraform {\n  backend \"oras\" {\n    repository = %q\n  }\n}\n", repository))
++}
++
++// writeBackendConfig creates a new backend configuration file without
++// overwriting any existing file, trying deterministic names in order.
++func writeBackendConfig(dir, body string) (string, error) {
+ 	for i := 0; ; i++ {
+ 		name := "backend.tf"
+ 		switch {
+@@ -127,7 +162,7 @@ func writeORASBackendConfig(dir, repository string) (string, error) {
+ 		if err != nil {
+ 			return "", err
+ 		}
+-		_, writeErr := fmt.Fprintf(file, "terraform {\n  backend \"oras\" {\n    repository = %q\n  }\n}\n", repository)
++		_, writeErr := file.WriteString(body)
+ 		closeErr := file.Close()
+ 		if writeErr != nil || closeErr != nil {
+ 			_ = os.Remove(path)
+@@ -170,11 +205,22 @@ func gitModulePrefix(ctx context.Context, dir string) (string, bool) {
+ 	return strings.TrimSpace(string(out)), true
+ }
+ 
++// emitGeneratedORASConfigWarning keeps the original ORAS warning helper.
+ func emitGeneratedORASConfigWarning(view views.Init, path string, code int) {
++	emitGeneratedBackendConfigWarning(view, path, "oras", "", code)
++}
++
++func emitGeneratedBackendConfigWarning(view views.Init, path, backend, hint string, code int) {
+ 	if path == "" || code == 0 {
+ 		return
+ 	}
+-	view.Diagnostics(tfdiags.Diagnostics{tfdiags.Sourceless(tfdiags.Warning,
+-		"Generated ORAS backend configuration was kept",
+-		fmt.Sprintf("Initialization did not complete, but %s was kept. Fix the error above and run \"gh tofu init\" again. OpenTofu handles state migration and confirmation natively.", path))})
++	summary := "Generated ORAS backend configuration was kept"
++	if backend == "git" {
++		summary = "Generated Git backend configuration was kept"
++	}
++	detail := fmt.Sprintf("Initialization did not complete, but %s was kept. Fix the error above and run \"gh tofu init\" again. OpenTofu handles state migration and confirmation natively.", path)
++	if backend == "git" && hint != "" {
++		detail += fmt.Sprintf(" Ensure the state repository exists: %s", hint)
++	}
++	view.Diagnostics(tfdiags.Diagnostics{tfdiags.Sourceless(tfdiags.Warning, summary, detail)})
+ }
+diff --git a/internal/command/init_oras_assistant_test.go b/internal/command/init_oras_assistant_test.go
+index fac2d8054..666c56822 100644
+--- a/internal/command/init_oras_assistant_test.go
++++ b/internal/command/init_oras_assistant_test.go
+@@ -164,7 +164,7 @@ func TestMaybeSetupORASBackend(t *testing.T) {
+ 			"invalid repository",
+ 			map[string]string{"main.tf": "terraform {}\n"},
+ 			nil,
+-			map[string]string{"oras-backend-setup": "yes", "oras-backend-repository": "ghcr.io/org/state:latest"},
++			map[string]string{"oras-backend-setup": "yes", "backend-choice": "", "oras-backend-repository": "ghcr.io/org/state:latest"},
+ 			"", "tag or digest", false, "",
+ 		},
+ 		{
+@@ -178,7 +178,7 @@ func TestMaybeSetupORASBackend(t *testing.T) {
+ 			"writes parsed config",
+ 			map[string]string{"main.tf": "terraform {}\n"},
+ 			nil,
+-			map[string]string{"oras-backend-setup": "yes", "oras-backend-repository": "ghcr.io/org/state"},
++			map[string]string{"oras-backend-setup": "yes", "backend-choice": "", "oras-backend-repository": "ghcr.io/org/state"},
+ 			"backend.tf", "", true, "",
+ 		},
+ 	}
+@@ -243,6 +243,7 @@ func TestMaybeSetupORASBackendSkipsShadowedTfFile(t *testing.T) {
+ 	defer done(t)
+ 	cleanup := testInputMap(t, map[string]string{
+ 		"oras-backend-setup":      "yes",
++		"backend-choice":          "",
+ 		"oras-backend-repository": "ghcr.io/org/state",
+ 	})
+ 	defer cleanup()
