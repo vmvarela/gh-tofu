@@ -41,6 +41,7 @@ fi
     ./internal/command/views/... \
     ./internal/backend/local \
     ./internal/backend/remote-state/oras \
+    ./internal/backend/remote-state/git \
     ./internal/backend/init
 
   CGO_ENABLED=0 GOWORK=off go build -trimpath \
