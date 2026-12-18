@@ -206,10 +206,10 @@ index 000000000..3aba71a99
 +}
 diff --git a/internal/backend/remote-state/git/backend.go b/internal/backend/remote-state/git/backend.go
 new file mode 100644
-index 000000000..cfeac2ef1
+index 000000000..f602f5353
 --- /dev/null
 +++ b/internal/backend/remote-state/git/backend.go
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,351 @@
 +package git
 +
 +import (
@@ -222,7 +222,6 @@ index 000000000..cfeac2ef1
 +	"unicode"
 +
 +	"github.com/go-git/go-git/v5/plumbing"
-+	"github.com/go-git/go-git/v5/plumbing/object"
 +	"github.com/go-git/go-git/v5/plumbing/transport"
 +
 +	"github.com/opentofu/opentofu/internal/backend"
@@ -237,6 +236,11 @@ index 000000000..cfeac2ef1
 +	defaultMaxStateSize = 256 << 20
 +)
 +
++// Backend stores OpenTofu state in a Git repository.
++//
++// A Backend shares one in-memory *store across all its RemoteClients without a
++// mutex, so it is not safe for concurrent use; the OpenTofu CLI uses it
++// sequentially per workspace.
 +type Backend struct {
 +	*schema.Backend
 +	encryption encryption.StateEncryption
@@ -311,7 +315,7 @@ index 000000000..cfeac2ef1
 +	if err != nil {
 +		return err
 +	}
-+	lockBranch := plumbing.NewBranchReferenceName("locks/" + joinStatePath(state, backend.DefaultStateName+".tfstate"))
++	lockBranch := plumbing.NewBranchReferenceName(lockBranchName(state, backend.DefaultStateName))
 +	if err := lockBranch.Validate(); err != nil {
 +		return fmt.Errorf("state %q produces invalid lock branch %q: %w", state, lockBranch, err)
 +	}
@@ -351,6 +355,10 @@ index 000000000..cfeac2ef1
 +func (b *Backend) StateMgr(_ context.Context, workspace string) (statemgr.Full, error) {
 +	if b.store == nil {
 +		return nil, fmt.Errorf("backend is not configured")
++	}
++	lockBranch := plumbing.NewBranchReferenceName(lockBranchName(b.state, workspace))
++	if err := lockBranch.Validate(); err != nil {
++		return nil, fmt.Errorf("workspace %q produces invalid lock branch %q: %w", workspace, lockBranch, err)
 +	}
 +	return remote.NewState(b.newClient(workspace), b.encryption), nil
 +}
@@ -412,44 +420,7 @@ index 000000000..cfeac2ef1
 +	if name == backend.DefaultStateName || name == "" {
 +		return fmt.Errorf("can't delete default state")
 +	}
-+	tip, ok, err := b.store.fetchRef(ctx, b.ref)
-+	if err != nil {
-+		return err
-+	}
-+	if !ok {
-+		return nil
-+	}
-+	p := joinStatePath(b.state, name+".tfstate")
-+	_, found, err := b.store.readFile(tip, p)
-+	if err != nil {
-+		return err
-+	}
-+	if !found {
-+		return nil
-+	}
-+	commit, err := object.GetCommit(b.store.storage, tip)
-+	if err != nil {
-+		return err
-+	}
-+	tree, err := b.store.updatePath(commit.TreeHash, true, p, nil, true)
-+	if err != nil {
-+		return err
-+	}
-+	h, err := b.store.commitTree(tree, []plumbing.Hash{tip}, fmt.Sprintf("Delete workspace %q", name))
-+	if err != nil {
-+		return err
-+	}
-+	if err := b.store.pushRef(ctx, b.ref, h); err != nil {
-+		newTip, newOK, ferr := b.store.fetchRef(ctx, b.ref)
-+		if ferr == nil && newOK {
-+			_, stillFound, rerr := b.store.readFile(newTip, p)
-+			if rerr == nil && !stillFound {
-+				return nil
-+			}
-+		}
-+		return err
-+	}
-+	return nil
++	return b.newClient(name).deleteState(ctx, fmt.Sprintf("Delete workspace %q", name))
 +}
 +
 +type repoKind int
@@ -778,10 +749,10 @@ index 000000000..14e4fbb50
 +}
 diff --git a/internal/backend/remote-state/git/client.go b/internal/backend/remote-state/git/client.go
 new file mode 100644
-index 000000000..c3bdc6a70
+index 000000000..720ef1077
 --- /dev/null
 +++ b/internal/backend/remote-state/git/client.go
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,320 @@
 +package git
 +
 +import (
@@ -799,6 +770,9 @@ index 000000000..c3bdc6a70
 +	"github.com/opentofu/opentofu/internal/states/statemgr"
 +)
 +
++// RemoteClient reads and writes one workspace's state through the Backend's
++// shared *store. It has no mutex and is not safe for concurrent use; the
++// OpenTofu CLI calls it sequentially per workspace.
 +type RemoteClient struct {
 +	store        *store
 +	workspace    string
@@ -821,8 +795,12 @@ index 000000000..c3bdc6a70
 +	return c.statePath() + ".lock"
 +}
 +
++func lockBranchName(state, workspace string) string {
++	return "locks/" + joinStatePath(state, workspace+".tfstate")
++}
++
 +func (c *RemoteClient) lockBranch() string {
-+	return "locks/" + c.statePath()
++	return lockBranchName(c.state, c.workspace)
 +}
 +
 +func (c *RemoteClient) fetchLock(ctx context.Context, branch, p string) (plumbing.Hash, bool, *statemgr.LockInfo, error) {
@@ -947,6 +925,10 @@ index 000000000..c3bdc6a70
 +}
 +
 +func (c *RemoteClient) Delete(ctx context.Context) error {
++	return c.deleteState(ctx, fmt.Sprintf("Delete state for workspace %q", c.workspace))
++}
++
++func (c *RemoteClient) deleteState(ctx context.Context, message string) error {
 +	tip, ok, err := c.store.fetchRef(ctx, c.ref)
 +	if err != nil {
 +		return err
@@ -976,7 +958,7 @@ index 000000000..c3bdc6a70
 +	if err != nil {
 +		return err
 +	}
-+	h, err := c.store.commitTree(tree, []plumbing.Hash{tip}, fmt.Sprintf("Delete state for workspace %q", c.workspace))
++	h, err := c.store.commitTree(tree, []plumbing.Hash{tip}, message)
 +	if err != nil {
 +		return err
 +	}
@@ -1093,10 +1075,10 @@ index 000000000..c3bdc6a70
 +}
 diff --git a/internal/backend/remote-state/git/git_test.go b/internal/backend/remote-state/git/git_test.go
 new file mode 100644
-index 000000000..41adc918b
+index 000000000..0dc28bce1
 --- /dev/null
 +++ b/internal/backend/remote-state/git/git_test.go
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,315 @@
 +package git
 +
 +import (
@@ -1310,7 +1292,18 @@ index 000000000..41adc918b
 +			t.Fatalf("WorkspaceExists(%q) = %v, want %v", tc.name, exists, tc.want)
 +		}
 +	}
-+	if err := b.DeleteWorkspace(ctx, "dev", false); err != nil {
++	b2 := testBackend(t, url, nil)
++	info := statemgr.NewLockInfo()
++	if _, err := cDev.Lock(ctx, info); err != nil {
++		t.Fatalf("Lock dev: %v", err)
++	}
++	if err := b2.DeleteWorkspace(ctx, "dev", false); err == nil {
++		t.Fatal("DeleteWorkspace(dev) succeeded while locked")
++	}
++	if err := cDev.Unlock(ctx, info.ID); err != nil {
++		t.Fatalf("Unlock dev: %v", err)
++	}
++	if err := b2.DeleteWorkspace(ctx, "dev", false); err != nil {
 +		t.Fatalf("DeleteWorkspace(dev): %v", err)
 +	}
 +	got, err = b.Workspaces(ctx)
@@ -1325,6 +1318,19 @@ index 000000000..41adc918b
 +	}
 +	if err := b.DeleteWorkspace(ctx, "default", false); err == nil {
 +		t.Fatal("DeleteWorkspace(default) succeeded")
++	}
++}
++
++func TestStateMgrRejectsInvalidWorkspace(t *testing.T) {
++	ctx := t.Context()
++	b := testBackend(t, newBareRepo(t), nil)
++	for _, workspace := range []string{".foo", "a..b", "bad name"} {
++		if _, err := b.StateMgr(ctx, workspace); err == nil {
++			t.Errorf("StateMgr(%q) succeeded, want error", workspace)
++		}
++	}
++	if _, err := b.StateMgr(ctx, "dev"); err != nil {
++		t.Fatalf("StateMgr(dev): %v", err)
 +	}
 +}
 +
@@ -1390,10 +1396,10 @@ index 000000000..41adc918b
 +}
 diff --git a/internal/backend/remote-state/git/store.go b/internal/backend/remote-state/git/store.go
 new file mode 100644
-index 000000000..d1ca22929
+index 000000000..19a74ebd1
 --- /dev/null
 +++ b/internal/backend/remote-state/git/store.go
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,307 @@
 +// Lock layout adapted from plumber-cd/terraform-backend-git (Apache-2.0).
 +package git
 +
@@ -1427,27 +1433,6 @@ index 000000000..d1ca22929
 +	storage := memory.NewStorage()
 +	remote := gogit.NewRemote(storage, &config.RemoteConfig{Name: "origin", URLs: []string{repoURL}})
 +	return &store{repoURL: repoURL, storage: storage, remote: remote, auth: auth}
-+}
-+
-+func (s *store) listRefs(ctx context.Context) (map[string]plumbing.Hash, error) {
-+	auth, err := s.auth(ctx)
-+	if err != nil {
-+		return nil, err
-+	}
-+	refs, err := s.remote.ListContext(ctx, &gogit.ListOptions{Auth: auth})
-+	if err != nil {
-+		if errors.Is(err, transport.ErrEmptyRemoteRepository) {
-+			return map[string]plumbing.Hash{}, nil
-+		}
-+		return nil, err
-+	}
-+	out := make(map[string]plumbing.Hash, len(refs))
-+	for _, ref := range refs {
-+		if ref.Type() == plumbing.HashReference {
-+			out[ref.Name().String()] = ref.Hash()
-+		}
-+	}
-+	return out, nil
 +}
 +
 +func (s *store) fetchRef(ctx context.Context, branch string) (plumbing.Hash, bool, error) {
