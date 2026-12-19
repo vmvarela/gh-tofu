@@ -2,8 +2,9 @@
 
 gh-tofu 1.13.x (`oras` on oras-state v0.6.3). **At most one active writer per
 workspace state** (`apply`, `state push/mv/rm`, workspace delete publish state).
-`plan` locks by default; `state pull`, `history *` never lock. Different
-workspaces: independent locks, parallel OK. Examples use `tofu`.
+`plan` locks by default (do not use `-lock=false` as a general workaround);
+`state pull`, `history *` never lock. Different workspaces: independent locks,
+parallel OK — unless they manage the same resources. Examples use `tofu`.
 
 |                | `oras`                                          | `git`                                              |
 | -------------- | ----------------------------------------------- | -------------------------------------------------- |
@@ -15,7 +16,7 @@ workspaces: independent locks, parallel OK. Examples use `tofu`.
 
 ```mermaid
 flowchart LR
-    L["Lock"] --> R["Read state"] --> A["Plan / Apply"] --> V{"Verify lock"}
+    L["Lock"] --> R["Read state"] --> A["Plan / Apply / Push"] --> V{"Verify lock"}
     V -->|"mine"| W["Write state"] --> U["Unlock"]
     V -->|"lost"| E["errored.tfstate<br/>reconcile - do not re-run"]
     P["state pull / history"] -.->|"no lock"| R
@@ -50,17 +51,17 @@ sequenceDiagram
 
 A process that lost its lock refuses to write: `refusing to write state`.
 
-| `lock_ttl`      | meaning |
+| `lock_ttl` (`TF_BACKEND_ORAS_LOCK_TTL`) | meaning |
 | --------------- | ------- |
 | `0` (default)   | never expires; cleared only by release or `force-unlock` |
-| `> 0`           | expiry stored at acquisition, never renewed; a later `Lock` after expiry may clear + take over; compared to the reader's clock (skew unmodeled) |
+| `> 0`           | expiry stored at acquisition, never renewed; a later `Lock` **by a writer also configured with `lock_ttl > 0`** after expiry may clear + take over; compared to the reader's clock (skew unmodeled) |
 
 Choose a TTL longer than your worst apply: expiry mid-apply ⇒ lock lost.
 
 ### External serialization (the lock detects, it does not schedule)
 
 - One pipeline per state repository; several pipelines sharing one ⇒ serialize externally across all of them.
-- GitHub Actions `concurrency` is repository-scoped (never sees other repos, forks or local runs): key the group by state repo + workspace, `cancel-in-progress: false` for applies.
+- GitHub Actions `concurrency` is repository-scoped (never sees other repos, forks or local runs): key the group by state repo + workspace, `cancel-in-progress: false` for applies; a newly queued run supersedes the pending one, and cancelling an apply mid-run can split it between the infra change and the state write.
 - Local writers are invisible to CI: CI-only or announce-and-lock (`-lock-timeout` waits to acquire, it does not fence the holder). Before changing `max_versions`, stop old runners and let retention finish.
 
 ### Recovery
@@ -70,17 +71,19 @@ Choose a TTL longer than your worst apply: expiry mid-apply ⇒ lock lost.
 | `state is locked` (+ holder info) | confirm idle → `force-unlock <ID>` |
 | `refusing to write state: this process no longer holds the state lock` | recover from `errored.tfstate`; do not re-run |
 | `mutable OCI tag moved or ambiguous` | inspect remote state first |
-| `state published under "…", but publishing version tag "…" failed` | state is live; audit history |
-| `Failed to save state` + `errored.tfstate` | verify snapshot, push if newest |
+| `state published under "…", but publishing version tag "…" failed` | state was published (may since be superseded); audit history |
+| `Failed to save state` + `errored.tfstate` | keep a secured copy of remote; verify snapshot, push only if still newest |
 | `may remain locked under tag` | inspect lock tag holder ID before force-unlock |
-| `… is also tagged` / `ErrForeignAlias` | re-point that tag deliberately, re-run |
+| `… is also tagged` / `ErrForeignAlias` ("alias manifests this operation cannot remove") | nothing was deleted; re-point that tag deliberately, re-run |
 
 ```mermaid
 flowchart TD
-    S["Something failed"] --> Q1{"Locked by<br/>another writer?"}
+    S["Something failed"] --> Q0{"May remain locked<br/>under tag?"}
+    Q0 -->|"yes"| A0["Inspect holder ID first<br/>confirm idle → force-unlock"]
+    Q0 -->|"no"| Q1{"Locked by<br/>another writer?"}
     Q1 -->|"yes"| A1["Confirm idle<br/>force-unlock the ID"]
     Q1 -->|"no"| Q2{"Write refused or<br/>save failed?"}
-    Q2 -->|"yes"| A2["errored.tfstate: reconcile<br/>remote + real infra, then push<br/>Never just re-run apply"]
+    Q2 -->|"yes"| A2["errored.tfstate: reconcile<br/>remote + real infra first<br/>newest? push : winner's state wins<br/>Never -force over it, never re-run"]
     Q2 -->|"no"| Q3{"Outcome unknown?<br/>(ambiguous tag)"}
     Q3 -->|"yes"| A3["Inspect remote state<br/>No retry, no rollback"]
     Q3 -->|"no"| Q4{"State published but<br/>history copy failed?"}
@@ -92,15 +95,17 @@ flowchart TD
 
 Notes the diagram cannot carry: `force-unlock` checks nothing else (GHCR
 retags the lock to `unlocked-`); pre-v0.3.1 non-canonical `unlocked-` markers
-are repaired by `force-unlock` on oras-state ≥ v0.5.1 — upgrade, re-run once.
+are repaired by `force-unlock` on oras-state ≥ v0.5.1 (symptom: `unlocked marker tag "…" does not hold a valid unlock marker`) — upgrade, re-run once.
 Never force-unlock under a live writer. Keep `errored.tfstate` secured (it is
-state), delete it after recovery. Partial history: the next write continues
+state), never commit it, delete it after recovery. Partial history: the next write continues
 version numbering; missing history stays missing.
 
 ### GitHub Actions (GHCR) example
 
-Synthetic only (`terraform_data`); replace `OWNER`, copy workflow to
-`.github/workflows/`. Explicit `confirm_apply` input required before apply.
+Synthetic only (`terraform_data`); replace `OWNER` and `<pinned>` (keep the
+action `version:` in sync), copy workflow to `.github/workflows/`; change the
+`main` guard if your default branch differs. Explicit `confirm_apply` input
+required before apply.
 
 ```hcl
 terraform {
@@ -118,15 +123,23 @@ on:
     inputs: { confirm_apply: { type: boolean, required: true, default: false } }
 jobs:
   example:
+    runs-on: ubuntu-latest
     if: ${{ inputs.confirm_apply && github.ref == 'refs/heads/main' }}
     permissions: { contents: read, packages: write }
     concurrency: { group: ghcr.io-OWNER-infra-state-default, cancel-in-progress: false }
     steps:
-      - uses: actions/checkout@v7     # persist-credentials: false
-      - uses: vmvarela/gh-tofu@<pinned>
-      - run: gh-tofu init             # env: GH_TOKEN
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: vmvarela/gh-tofu@d35456dfdbbd2d14319d43c2ab8e2388aa5eb806 # v1.13.9
+        with:
+          version: "1.13.9"
+      - run: gh-tofu init
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
       - run: gh-tofu plan -out=tfplan
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
       - run: gh-tofu apply tfplan
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
 ```
 
 - Package **private** (visibility ≠ repo visibility; verify after first publication). Existing package: **Package settings → Manage Actions access** → add workflow repo, grant write — a repo link alone is not enough; if first write cannot create it, bootstrap with an authorized publisher, grant access, re-run.
@@ -140,9 +153,9 @@ Adapted from [terraform-backend-git](https://github.com/plumber-cd/terraform-bac
 
 ```
 repository (must already exist)
-  <ref> (default main)                 tfstate/<ws>.tfstate
-  locks/<state>/<ws>.tfstate           └─ file <state>/<ws>.tfstate.lock (JSON lock info)
-                                          present ⇔ lock held · branch never deleted
+  <ref> (default main):            <state>/<ws>.tfstate
+  locks/<state>/<ws>.tfstate:      <state>/<ws>.tfstate.lock (JSON lock info;
+                                   present ⇔ lock held · branch never deleted)
 ```
 
 Plumbing-only go-git (no worktree/`HEAD`/force), shallow `Depth: 1`; shared
@@ -150,7 +163,7 @@ in-memory store, not goroutine-safe — the CLI is sequential.
 
 ```mermaid
 flowchart TD
-    T["Lock attempt: FF commit"] --> TIP{"Lock tip contains"}
+    T["Lock attempt: FF commit"] --> TIP{"Refetched lock tip contains:"}
     TIP -->|"my ID"| G["Get: record blob MD5"]
     TIP -->|"other ID"| LE["LockError with holder info"]
     TIP -->|"unchanged"| PE["Original push error"]
@@ -177,7 +190,7 @@ CAS turns a silent serial regression into a loud refusal.
 | ------- | ------ |
 | lock held by a dead process | ID from error, or `git show origin/locks/<state>/<ws>.tfstate:<state>/<ws>.tfstate.lock` → `tofu force-unlock <LOCK_ID>` (pushes release commit; no branch surgery) |
 | stale write rejected | re-run; nothing was published |
-| lock lost during `apply` | keep `errored.tfstate` secured → reconcile vs remote + real infra → push verified snapshot; do not just re-run |
+| lock lost during `apply` | keep `errored.tfstate` secured → reconcile vs remote + real infra → push only if still newest (`state push` rejects incompatible serial/lineage unless `-force`; if superseded, the current state wins — never `-force` over it); do not just re-run |
 | empty repo / missing ref | reads = empty state; first write bootstraps orphan root commits |
 | corrupt/hand-edited state | fix in a normal commit (tip blob is the state); roll back with `git revert` — no `history restore`; `history show` only reads |
 | lock branch left after workspace delete | harmless (no `.lock` file); reused next lock |
@@ -192,8 +205,8 @@ Operating requirements:
 ### Migrating from the terraform-backend-git daemon
 
 ```
-daemon --state path/to/state.tfstate ──► state = "path/to", workspace "state" (no rename)
-any other layout ──► git mv <old> <state>/<workspace>.tfstate  (once, normal commit)
+daemon --state path/to/state.tfstate ──► state = "path/to", select workspace "state" (no rename)
+any other layout ──► git mv <old> <state>/<workspace>.tfstate  (once, in a normal commit on <ref>, then push)
 daemon sops/AES ──✗── nothing carries over: use OpenTofu's native encryption block
 ```
 

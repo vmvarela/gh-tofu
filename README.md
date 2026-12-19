@@ -85,8 +85,9 @@ root module has no `backend` or `cloud` block:
 3. It asks for the repository, pre-filled with a suggestion when `origin` is a
    `github.com` HTTPS or SSH URL. For ORAS the suggestion is
    `ghcr.io/<owner>/<repo>-tfstate`, plus the module's subdirectory inside the
-   repository. For git it preserves the origin's HTTPS/SSH form as
-   `<owner>/<repo>-tfstate` and, in a submodule, puts the module prefix in the
+   repository. For git it preserves the origin's form:
+   `https://github.com/<owner>/<repo>-tfstate(.git)` or
+   `git@github.com:<owner>/<repo>-tfstate.git`; in a submodule it puts the module prefix in the
    generated `state` attribute. Edit it before accepting. Other hosts, host aliases
    and GitHub Enterprise URLs produce no suggestion.
 4. It writes `backend.tf` in the working directory, or `backend.gh-tofu.tf`,
@@ -201,7 +202,7 @@ terraform {
 ```
 
 `repository` is read from the backend block or `-backend-config`; embedded
-credentials, a query and a fragment are rejected. (The literal-only and
+credentials in https/file URLs, a query and a fragment are rejected. (The literal-only and
 `-backend-config` restrictions described under *Configure the ORAS backend* apply
 to ORAS.)
 Supported endpoints are `https://`, `ssh://`, scp-like `git@host:path` and
@@ -219,8 +220,9 @@ creates the branch as an orphan root commit.
 | `insecure_host_key` | `false` | SSH only: skip `known_hosts` verification. Off is the default. |
 
 Authentication is picked by endpoint scheme on every operation. For HTTPS it
-tries `GIT_USERNAME`/`GIT_PASSWORD` (or their `*_FILE` variants), then — for
-`github.com` only — `GITHUB_TOKEN`, `GH_TOKEN` and `gh auth token`; tokens are
+tries `GIT_USERNAME` with `GIT_PASSWORD`/`GIT_PASSWORD_FILE`, then — for
+`github.com` only — `GITHUB_TOKEN`/`GITHUB_TOKEN_FILE`, `GH_TOKEN` and
+`gh auth token`; tokens are
 never sent to other hosts. For SSH it uses ssh-agent when `SSH_AUTH_SOCK` is
 set and the agent holds at least one identity; an unreachable or empty agent
 falls back to the `SSH_PRIVATE_KEY` path (default `~/.ssh/id_rsa`). A key with
@@ -236,9 +238,10 @@ requirements on the state ref or on `locks/*`. See the
 recovery*, including migrating state from the terraform-backend-git daemon.
 
 The first-run `init` assistant offers a choice between the ORAS and git
-backends. For a `github.com` origin it suggests
-`github.com/<owner>/<repo>-tfstate` (preserving the origin's HTTPS/SSH form)
-and, in a submodule, puts the module prefix in the generated `state`
+backends. For a `github.com` origin it suggests the origin's form
+(`https://github.com/<owner>/<repo>-tfstate(.git)` or
+`git@github.com:<owner>/<repo>-tfstate.git`) and, in a submodule, puts the
+module prefix in the generated `state`
 attribute. The state repository must already exist — unlike GHCR, GitHub does
 not create it on first push; the prompt includes the
 `gh repo create <owner>/<name>-tfstate --private` hint.
