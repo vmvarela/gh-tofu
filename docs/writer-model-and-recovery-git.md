@@ -45,6 +45,11 @@ a time.
   positional ordinal (1 = oldest) that renumbers if history is rewritten.
   Listing fetches the full ref history (Depth 0), which costs noticeable
   memory/time on large state repositories.
+- **Snapshot metadata is preserved and checked.** Like ORAS, this backend
+  exposes OpenTofu's `Migrator` interface (delegated to the underlying remote
+  state manager): `state pull` exports the real serial/lineage, `state push`
+  enforces the usual serial/lineage compatibility check unless `-force` is
+  passed, and migrations preserve lineage/serial.
 
 ## Locks
 
@@ -79,6 +84,9 @@ serial regression.
   manual branch surgery is needed or safe.
 - **Stale write rejected**: re-run the command; it re-reads current state.
   Nothing was published.
+- **Lock lost during apply**: keep any `errored.tfstate` secured, reconcile it
+  against remote state and real infrastructure, then push the verified
+  snapshot; do not just re-run.
 - **Empty repository or missing ref**: reads return empty state and the first
   write bootstraps `<ref>` (and the lock branch) as orphan root commits.
 - **Corrupt or hand-edited state file**: fix it in a normal commit; the tip
@@ -105,10 +113,9 @@ serial regression.
 
 The daemon stored one explicit file path (`--state path/to/state.tfstate`) on
 a ref. In this backend the path key is `<state>/<workspace>.tfstate`, so a
-daemon state at `path/to/state.tfstate` maps to `state = "path/to"`, workspace
-`state` — its file needs one rename to `path/to/state.tfstate`... which is
-itself: set `state = "path/to"` and the file `state.tfstate` already matches
-workspace `state`. For any other layout, rename once:
+daemon state at `path/to/state.tfstate` already matches with
+`state = "path/to"` and workspace `state` — no rename needed. For any other
+layout, rename once:
 
 ```sh
 git checkout <ref>

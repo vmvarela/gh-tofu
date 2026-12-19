@@ -67,7 +67,7 @@ stored in the lock manifest and is never renewed.
 - Choose a TTL comfortably longer than your worst-case apply. There is no
   renewal: a lease that expires mid-apply causes exactly the failure described
   under [lock loss](#lock-lost-or-lease-expired-during-an-operation) below.
-  Defaults and other options: [backend options](../README.md#backend-options).
+  Defaults and other options: [backend options](../README.md#oras-backend-options).
 
 `tofu force-unlock <LOCK_ID>` releases a lock. It requires the exact holder ID
 from the lock error, marks the registry lock gone (on GHCR it retags to the
@@ -174,13 +174,13 @@ directory rather than losing it, and stops with `Failed to save state`.
     - You are the only writer (lease expired, forced unlock, infrastructure
       error): treat `errored.tfstate` as a recovery candidate, then compare it
       with remote state and actual infrastructure before restoring it.
-4. This adapter does not expose OpenTofu's optional `Migrator` or
-   `PersistentMeta` state-manager interfaces. As a result, `state push` does not
-   enforce the usual serial/lineage checks, and `state pull` may export empty
-   serial/lineage metadata. Do not rely on those checks to protect a push: first
-   preserve a secured copy of the remote state, verify the snapshot's contents
-   against actual infrastructure, and confirm no writer is active. Keep the
-   default state lock enabled; `-force` does not restore the missing checks.
+4. Both adapters expose OpenTofu's `Migrator` interface (delegated to the
+   underlying remote state manager), so snapshot metadata is preserved and
+   checked: `state pull` exports the real serial/lineage, and `state push`
+   rejects a snapshot that fails the usual serial/lineage compatibility check
+   unless `-force` is passed. Preserve a secured copy of the remote state
+   anyway before pushing, keep the default state lock enabled, and verify the
+   snapshot against actual infrastructure.
 5. After a carefully verified recovery, run `tofu plan` to inspect remaining
    differences. Keep the snapshot until recovery is complete.
 
