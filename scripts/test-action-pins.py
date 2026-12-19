@@ -6,7 +6,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FILES = sorted((ROOT / '.github' / 'workflows').glob('*.yml')) + [
-    ROOT / 'examples' / 'ghcr' / 'workflow.yml']
+    ROOT / 'docs' / 'writer-model-and-recovery.md']  # its yaml example is copy-pasteable
 USES = re.compile(r'^\s*(?:-\s*)?uses:\s*(\S+)')
 SHA = re.compile(r'^[0-9a-f]{40}$')
 PINNED = re.compile(r'@[0-9a-f]{40}\s+#\s*v\d+[^ ]*\s*$')

@@ -1,234 +1,214 @@
-# Writer model and state recovery
+# Writer model and recovery — `oras` and `git`
 
-This document describes gh-tofu 1.13.x — the `oras` backend built on
-[oras-state](https://github.com/vmvarela/oras-state) `v0.6.3`. It states the
-writer model the backend supports, how to serialize writers outside gh-tofu,
-and how to recover after lock or publication failures.
+gh-tofu 1.13.x (`oras` on oras-state v0.6.3). **At most one active writer per
+workspace state** (`apply`, `state push/mv/rm`, workspace delete publish state).
+`plan` locks by default (do not use `-lock=false` as a general workaround);
+`state pull`, `history *` never lock. Different workspaces: independent locks,
+parallel OK — unless they manage the same resources. Examples use `tofu`.
 
-Examples use `tofu`; substitute your install form: the `gh tofu` extension
-command or the optional `tofu` symlink.
+|                | `oras`                                          | `git`                                              |
+| -------------- | ----------------------------------------------- | -------------------------------------------------- |
+| Stores         | OCI manifests/tags in a registry                | `<state>/<ws>.tfstate` files on branch `<ref>`     |
+| Lock           | lock manifest tag, generation counter, TTL lease | commit on `locks/…` branch; `.lock` file ⇔ held    |
+| Write safety   | lock re-verified before write; tags last-writer-wins; fail closed | lock verified + compare-and-swap on blob MD5; refuse to write |
+| History        | version tags, `max_versions` (GHCR never prunes) | commits on `<ref>`; never pruned; delete ≠ purge   |
+| Serial/lineage | both: Migrator ✓ real serial/lineage preserved and checked; `state push` rejects incompatible unless `-force` | same |
 
-> Portable compare-and-swap on OCI tags is an upstream investigation:
-> [vmvarela/oras-state#11](https://github.com/vmvarela/oras-state/issues/11).
-> This document deliberately does not present extra checks, re-tags or delays
-> as a strict concurrency fix.
+```mermaid
+flowchart LR
+    L["Lock"] --> R["Read state"] --> A["Plan / Apply / Push"] --> V{"Verify lock"}
+    V -->|"mine"| W["Write state"] --> U["Unlock"]
+    V -->|"lost"| E["errored.tfstate<br/>reconcile - do not re-run"]
+    P["state pull / history"] -.->|"no lock"| R
+```
 
-## Supported writer model
+## ORAS
 
-**At most one active writer per state repository workspace.** A writer is any
-operation that publishes state: `apply`, `state push`, `state mv`, `state rm`,
-or workspace deletion. Any process with registry credentials can write — the
-state repository, not your configuration repository, is the boundary.
+```
+OCI repository (e.g. ghcr.io/<owner>/<repo>-tfstate)
+  current-state tag ──► latest snapshot          (mutable: last writer wins)
+  version tags ───────► retained history         (max_versions; GHCR: unbounded)
+  lock tag ───────────► holder manifest + generation (+ unlocked- marker)
+```
 
-- **`plan` does not publish state, but acquires the exclusive state lock by
-  default**, so it participates in lock contention with other operations. The
-  read-only commands `state pull` and `history list|show|pull` do not acquire
-  that lock and may run concurrently. Do not use `-lock=false` as a general
-  workaround.
-- **Different workspaces** in the same state repository hold independent locks
-  and can be written in parallel — but they may still touch the same
-  infrastructure resources.
-- **OCI tags are last-writer-wins.** There is no compare-and-swap on a tag and
-  registries do not enforce leases. The backend narrows races and fails closed;
-  it cannot eliminate them.
+No CAS on tags exists upstream ([oras-state#11](https://github.com/vmvarela/oras-state/issues/11)):
+the backend narrows races and fails closed — mitigations, not fencing.
+Ambiguous registry reply ⇒ error, never blind retry.
 
-## What the state lock does
+```mermaid
+sequenceDiagram
+    participant A as "Writer A"
+    participant R as Registry
+    participant B as "Writer B"
+    A->>R: publish lock, generation n
+    B->>R: publish lock, generation n+1
+    A->>R: re-read tag after stability window
+    Note over A,B: both may believe they won
+    A->>R: verify holder is still A
+    Note over A,R: gap - takeover possible between verify and publish
+    A->>R: publish state
+```
 
-When an operation begins, the backend publishes a lock manifest for the
-workspace. It records the holder ID, operation, creation time and — when
-`lock_ttl` is set — an expiry. Acquisition increments a generation counter and
-re-reads the tag after a short stability window. This can detect some races and
-reduces the window for them, but it cannot prevent a competing acquisition; two
-simultaneous acquirers may both believe they won.
+A process that lost its lock refuses to write: `refusing to write state`.
 
-Nothing in OCI actually enforces this:
+| `lock_ttl` (`TF_BACKEND_ORAS_LOCK_TTL`) | meaning |
+| --------------- | ------- |
+| `0` (default)   | never expires; cleared only by release or `force-unlock` |
+| `> 0`           | expiry stored at acquisition, never renewed; a later `Lock` **by a writer also configured with `lock_ttl > 0`** after expiry may clear + take over; compared to the reader's clock (skew unmodeled) |
 
-- The backend re-verifies the lock **immediately before** each state write. The
-  verify and the write are separate operations, so another writer that takes
-  over in between does not see the check. A process that lost its lock refuses
-  to write (`refusing to write state`) instead of clobbering.
-- If a registry responds ambiguously while a mutable tag is published — for
-  example, the response is lost — the backend verifies the expected manifest
-  or returns an error. It never retries a publication blindly, because
-  re-applying a tag would overwrite whoever wrote last.
-- These are mitigations, not fencing.
+Choose a TTL longer than your worst apply: expiry mid-apply ⇒ lock lost.
 
-## Lock lifetime: TTL and staleness
+### External serialization (the lock detects, it does not schedule)
 
-`lock_ttl` (`TF_BACKEND_ORAS_LOCK_TTL`) sets a lease **at acquisition**; it is
-stored in the lock manifest and is never renewed.
+- One pipeline per state repository; several pipelines sharing one ⇒ serialize externally across all of them.
+- GitHub Actions `concurrency` is repository-scoped (never sees other repos, forks or local runs): key the group by state repo + workspace, `cancel-in-progress: false` for applies; a newly queued run supersedes the pending one, and cancelling an apply mid-run can split it between the infra change and the state write.
+- Local writers are invisible to CI: CI-only or announce-and-lock (`-lock-timeout` waits to acquire, it does not fence the holder). Before changing `max_versions`, stop old runners and let retention finish.
 
-- **Default `0`**: the lock never expires. A stale lock survives until it is
-  released or force-unlocked. No other writer will clear it automatically.
-- **`lock_ttl` `> 0`**: once the stored expiry passes, a *later* `Lock` attempt
-  by any writer configured with a positive TTL may clear the stale lock and
-  take over. The expiry is compared against the reader's local clock; clock
-  skew between holders is not modeled.
-- Choose a TTL comfortably longer than your worst-case apply. There is no
-  renewal: a lease that expires mid-apply causes exactly the failure described
-  under [lock loss](#lock-lost-or-lease-expired-during-an-operation) below.
-  Defaults and other options: [backend options](../README.md#backend-options).
+### Recovery
 
-`tofu force-unlock <LOCK_ID>` releases a lock. It requires the exact holder ID
-from the lock error, marks the registry lock gone (on GHCR it retags to the
-`unlocked-` marker, because GHCR cannot delete manifests), and — deliberately —
-checks nothing else.
+| Error string | First step |
+| ------------ | ---------- |
+| `state is locked` (+ holder info) | confirm idle → `force-unlock <ID>` |
+| `refusing to write state: this process no longer holds the state lock` | recover from `errored.tfstate`; do not re-run |
+| `mutable OCI tag moved or ambiguous` | inspect remote state first |
+| `state published under "…", but publishing version tag "…" failed` | state was published (may since be superseded); audit history |
+| `Failed to save state` + `errored.tfstate` | keep a secured copy of remote; verify snapshot, push only if still newest |
+| `may remain locked under tag` | inspect lock tag holder ID before force-unlock |
+| `… is also tagged` / `ErrForeignAlias` ("alias manifests this operation cannot remove") | nothing was deleted; re-point that tag deliberately, re-run |
 
-## External serialization
+```mermaid
+flowchart TD
+    S["Something failed"] --> Q0{"May remain locked<br/>under tag?"}
+    Q0 -->|"yes"| A0["Inspect holder ID first<br/>confirm idle → force-unlock"]
+    Q0 -->|"no"| Q1{"Locked by<br/>another writer?"}
+    Q1 -->|"yes"| A1["Confirm idle<br/>force-unlock the ID"]
+    Q1 -->|"no"| Q2{"Write refused or<br/>save failed?"}
+    Q2 -->|"yes"| A2["errored.tfstate: reconcile<br/>remote + real infra first<br/>newest? push : winner's state wins<br/>Never -force over it, never re-run"]
+    Q2 -->|"no"| Q3{"Outcome unknown?<br/>(ambiguous tag)"}
+    Q3 -->|"yes"| A3["Inspect remote state<br/>No retry, no rollback"]
+    Q3 -->|"no"| Q4{"State published but<br/>history copy failed?"}
+    Q4 -->|"yes"| A4["history list / pull the version<br/>No re-apply to republish"]
+    Q4 -->|"no"| Q5{"Foreign alias tag<br/>blocks a delete?"}
+    Q5 -->|"yes"| A5["Re-point the tag deliberately<br/>Never delete by digest"]
+    Q5 -->|"no"| A6["Nothing published: inspect real infra,<br/>import missing, then re-run"]
+```
 
-The lock detects contention; it does not schedule writers. Keep one mutating
-operation at a time per state repository workspace **by policy**, outside
-gh-tofu:
+Notes the diagram cannot carry: `force-unlock` checks nothing else (GHCR
+retags the lock to `unlocked-`); pre-v0.3.1 non-canonical `unlocked-` markers
+are repaired by `force-unlock` on oras-state ≥ v0.5.1 (symptom: `unlocked marker tag "…" does not hold a valid unlock marker`) — upgrade, re-run once.
+Never force-unlock under a live writer. Keep `errored.tfstate` secured (it is
+state), never commit it, delete it after recovery. Partial history: the next write continues
+version numbering; missing history stays missing.
 
-**A single pipeline.** Run applies from one workflow. If more than one
-pipeline exists (for example staging and production in different
-configuration repositories sharing a state repository), serialize them with an
-external scheduler that spans all of them.
+### GitHub Actions (GHCR) example
 
-**GitHub Actions concurrency is repository-scoped.** The `concurrency` key
-serializes workflow runs *within the repository that defines it*, keyed by the
-group you choose. That makes it a useful mitigation, not registry-wide fencing:
+Synthetic only (`terraform_data`); replace `OWNER` and `<pinned>` (keep the
+action `version:` in sync), copy workflow to `.github/workflows/`; change the
+`main` guard if your default branch differs. Explicit `confirm_apply` input
+required before apply.
 
-- It never sees runs from other repositories, forks, or local runs.
-- A newer queued run can replace an older pending run. Cancelling a running
-  `apply` can interrupt it between an infrastructure change and the state
-  write, leaving applied infrastructure and unwritten state.
-- Key the group by the state repository and workspace, for example
-  `state-vmvarela-infra-state-prod` (use the actual state repository name),
-  and set `cancel-in-progress: false` for jobs that apply. Re-running a
-  cancelled apply is recovery work (see
-  [recovery](#lock-lost-or-lease-expired-during-an-operation)), not a lost
-  cause — but decide it, don't let a queue do it.
+```hcl
+terraform {
+  backend "oras" {
+    repository   = "ghcr.io/OWNER/infra-state"
+    max_versions = 0
+  }
+}
+resource "terraform_data" "example" { input = "synthetic-state-only" }
+```
 
-**Local writers.** Anyone running `apply` from a workstation is invisible to
-CI concurrency groups. Agree on a rule — CI only, or announce-and-lock — and
-rely on the state lock to enforce the second: a second writer gets
-`state is locked` with the holder's operation and start time, and `-lock-timeout`
-only waits to *acquire*; it does not fence whoever holds it.
+```yaml
+on:
+  workflow_dispatch:
+    inputs: { confirm_apply: { type: boolean, required: true, default: false } }
+jobs:
+  example:
+    runs-on: ubuntu-latest
+    if: ${{ inputs.confirm_apply && github.ref == 'refs/heads/main' }}
+    permissions: { contents: read, packages: write }
+    concurrency: { group: ghcr.io-OWNER-infra-state-default, cancel-in-progress: false }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: vmvarela/gh-tofu@d35456dfdbbd2d14319d43c2ab8e2388aa5eb806 # v1.13.9
+        with:
+          version: "1.13.9"
+      - run: gh-tofu init
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: gh-tofu plan -out=tfplan
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: gh-tofu apply tfplan
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+```
 
-**Cross-repository scope.** Two writers using different *configuration*
-repositories against the *same* state repository share the lock (it lives in the
-registry) but not a concurrency group. Two writers using different *state*
-repositories share nothing at all — if their stacks touch common resources,
-that interference happens at the provider, and only external coordination by
-infrastructure scope can prevent it.
+- Package **private** (visibility ≠ repo visibility; verify after first publication). Existing package: **Package settings → Manage Actions access** → add workflow repo, grant write — a repo link alone is not enough; if first write cannot create it, bootstrap with an authorized publisher, grant access, re-run.
+- Least privilege: token permission *and* package access must both allow writing. Never upload state/plan/history as artifacts — they can contain secrets.
+- The example never deletes state; purging needs package-admin (`delete:packages`), keep it out of routine workflows. `max_versions = 0` disables history here; GHCR would not prune it if enabled.
 
-**Retention changes.** Before enabling or changing `max_versions`, stop older
-runners and let their background retention finish. A new process does not fence
-old ones.
+## Git
 
-## Recovery
+Adapted from [terraform-backend-git](https://github.com/plumber-cd/terraform-backend-git)
+(Apache-2.0); write semantics are gh-tofu's own.
 
-Quick reference:
+```
+repository (must already exist)
+  <ref> (default main):            <state>/<ws>.tfstate
+  locks/<state>/<ws>.tfstate:      <state>/<ws>.tfstate.lock (JSON lock info;
+                                   present ⇔ lock held · branch never deleted)
+```
 
-| Symptom in the command output | What it means | First step |
-| --- | --- | --- |
-| `state is locked` with holder info | Another writer holds the lock | Confirm no writer is active, then `force-unlock` |
-| `refusing to write state: this process no longer holds the state lock` | Your lock vanished or its lease expired before the write | Recover from `errored.tfstate`; do not simply re-run |
-| `mutable OCI tag moved or ambiguous` | The write's outcome is unknown | Inspect remote state before doing anything |
-| `state published under "…", but publishing version tag "…" failed` | Partial: state publication succeeded, history publication failed | Read current state and audit history |
-| `Failed to save state` after apply, plus `errored.tfstate` in the working directory | State save failed, local snapshot kept | Follow the recovery steps, then push the snapshot if it is the newest |
-| `may remain locked under tag` until cleared | Lock acquisition published a lock tag but could not verify it and could not clean it up | Inspect the named lock tag to confirm the holder ID. Before using `tofu force-unlock <ID>`, confirm that no writer is active |
-| "manifest … is also tagged" or "alias manifests this operation cannot remove" (`ErrForeignAlias`) from `tofu workspace delete`, history retention or `oras purge` | Another tag in the registry points at a manifest the command would delete, so nothing was deleted | Remove or re-point that tag deliberately and re-run; do not delete by digest by hand |
+Plumbing-only go-git (no worktree/`HEAD`/force), shallow `Depth: 1`; shared
+in-memory store, not goroutine-safe — the CLI is sequential.
 
-### Stuck lock
+```mermaid
+flowchart TD
+    T["Lock attempt: FF commit"] --> TIP{"Refetched lock tip contains:"}
+    TIP -->|"my ID"| G["Get: record blob MD5"]
+    TIP -->|"other ID"| LE["LockError with holder info"]
+    TIP -->|"unchanged"| PE["Original push error"]
+    G --> P{"Put: refetch"}
+    P -->|"lock not mine"| X1["Refuse to write"]
+    P -->|"blob changed"| X2["Refuse: stale view"]
+    P -->|"blob same"| C["Commit + push"]
+    C -->|"ok"| U["Unlock: commit removes .lock"]
+    C -->|"ambiguous"| Q{"Intended bytes<br/>present after refetch?"}
+    Q -->|"yes"| U
+    Q -->|"no"| X3["Original error"]
+```
 
-1. Read the holder from the error: who, operation, created, path.
-2. Confirm nothing is running: check CI runs for every repository that writes
-   this state repository, and anyone who shares credentials.
-3. `tofu force-unlock <LOCK_ID>`.
-4. If `lock_ttl > 0`, the next writer's `Lock` clears an expired lock by
-   itself; with the default `0` it never does.
-5. Workspaces written by releases that shipped oras-state before v0.3.1 can
-   hold a non-canonical `unlocked-` marker, which older builds reject with
-   `unlocked marker tag "…" does not hold a valid unlock marker` and no
-   `force-unlock` can clear. Versions shipping oras-state v0.5.1 or newer
-   repair that marker during `force-unlock`: re-run the command once after
-   upgrading.
+Contention is decided by refetching and reading the lock file — never by error
+text. The lock branch is **never deleted** (a delete carries no CAS and could
+remove a retaken lock; cost ≈2 tiny commits per cycle, one retained ref per
+workspace). No TTL: if a lock is force-unlocked under a live holder, the blob
+CAS turns a silent serial regression into a loud refusal.
 
-Do not force-unlock while a writer is active. The running writer loses its
-lease on the next verification and its state write is refused — you convert a
-clean failure into recovery work.
+- One unsigned commit per write/delete. History is forever (`max_state_size`, default 256 MiB, only stops accidents); deleting a workspace removes the current file only — **delete is not a purge**.
+- History versions: first-parent walk, one per commit where the blob exists and changed. `Digest` = commit hash (stable); `Version` = positional ordinal (1 = oldest), renumbers on rewrite. Listing fetches full history (`Depth: 0`) — costly on large repos.
 
-### Lock lost or lease expired during an operation
+| Symptom | Action |
+| ------- | ------ |
+| lock held by a dead process | ID from error, or `git show origin/locks/<state>/<ws>.tfstate:<state>/<ws>.tfstate.lock` → `tofu force-unlock <LOCK_ID>` (pushes release commit; no branch surgery) |
+| stale write rejected | re-run; nothing was published |
+| lock lost during `apply` | keep `errored.tfstate` secured → reconcile vs remote + real infra → push only if still newest (`state push` rejects incompatible serial/lineage unless `-force`; if superseded, the current state wins — never `-force` over it); do not just re-run |
+| empty repo / missing ref | reads = empty state; first write bootstraps orphan root commits |
+| corrupt/hand-edited state | fix in a normal commit (tip blob is the state); roll back with `git revert` — no `history restore`; `history show` only reads |
+| lock branch left after workspace delete | harmless (no `.lock` file); reused next lock |
 
-The operation reports `refusing to write state: this process no longer holds
-the state lock`. Infrastructure changes from this run may exist in the cloud;
-the state write was refused, so remote state does not record them. On `apply`,
-OpenTofu writes that attempted state to **`errored.tfstate`** in the working
-directory rather than losing it, and stops with `Failed to save state`.
+Operating requirements:
 
-1. Keep `errored.tfstate`. It contains the full intended end state and is as
-   sensitive as any state file — restrict access to it, never commit it, and
-   delete it once recovery is complete.
-2. Establish what actually happened. `tofu state pull > recovery-inspect.json`
-   (redirect to a file you secure) or run `tofu plan` to see the drift between
-   remote state and configuration, and compare against the cloud resources in
-   your provider's console or API.
-3. Decide who owns the workspace — check CI runs for every writing repository
-   and anyone sharing credentials first:
-    - Another writer superseded you: treat its state as authoritative, but
-      inspect infrastructure changes from both runs. A plan does not discover
-      resources absent from state; import or otherwise reconcile those resources
-      before applying again.
-    - You are the only writer (lease expired, forced unlock, infrastructure
-      error): treat `errored.tfstate` as a recovery candidate, then compare it
-      with remote state and actual infrastructure before restoring it.
-4. This adapter does not expose OpenTofu's optional `Migrator` or
-   `PersistentMeta` state-manager interfaces. As a result, `state push` does not
-   enforce the usual serial/lineage checks, and `state pull` may export empty
-   serial/lineage metadata. Do not rely on those checks to protect a push: first
-   preserve a secured copy of the remote state, verify the snapshot's contents
-   against actual infrastructure, and confirm no writer is active. Keep the
-   default state lock enabled; `-force` does not restore the missing checks.
-5. After a carefully verified recovery, run `tofu plan` to inspect remaining
-   differences. Keep the snapshot until recovery is complete.
+- Repo first: `gh repo create <owner>/<name>-tfstate --private` (GitHub does not create it on push).
+- No branch protection / required checks / signed commits on `<ref>` or `locks/*` — pushes are direct, commits unsigned.
+- Identity: `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL` → OS user → `gh-tofu <gh-tofu@localhost>`; set env vars in CI.
+- Write access = can rewrite history: private repo, few writers, protected identity.
 
-Never recover by immediately re-running `apply`: it reads the (older) remote
-state, plans against it, and re-creates changes you already made — a forked
-state and duplicated changes. Reconcile through the state file first.
+### Migrating from the terraform-backend-git daemon
 
-### Ambiguous publication
+```
+daemon --state path/to/state.tfstate ──► state = "path/to", select workspace "state" (no rename)
+any other layout ──► git mv <old> <state>/<workspace>.tfstate  (once, in a normal commit on <ref>, then push)
+daemon sops/AES ──✗── nothing carries over: use OpenTofu's native encryption block
+```
 
-When a state write ends in `mutable OCI tag moved or ambiguous`, the backend
-refused to proceed because it could not determine who owns the tag now. The
-write may or may not have applied. There is no rollback to perform.
-
-1. Do not retry the write from the same process.
-2. Read the remote state (`tofu state pull > recovery-inspect.json`, secured).
-3. If it already contains the intended result, you are done: confirm with a
-   fresh plan.
-4. If it does not, confirm no other writer is active and acquire the lock before
-   recovery. Compare the remote state with `errored.tfstate` (if present) and
-   inspect the actual infrastructure. A refresh does not discover resources
-   that were created but never recorded in state. Restore a verified snapshot or
-   import/reconcile such resources before applying again. Re-run only after
-   confirming there are no real changes missing from state.
-5. `errored.tfstate` may exist from the failed run; keep it secured until the
-   fresh run has converged.
-
-### Partial history publication
-
-`state published under "state-…", but publishing version tag "stver-…-vN"
-failed` means the current state **is** published and was verified as ours at
-that moment, while the retention copy failed. There is no rollback and no
-automatic retry.
-
-- The state tag may have been superseded by a later writer when you observe the
-  error. Do not assume version `N` is absent or belongs to this write; inspect
-  its entry and metadata with `tofu history list`.
-- Do not re-apply to republish history. The next successful write continues
-  version numbering from what exists; there is no automatic retry or rollback.
-- If the expected version exists, inspect it with
-  `tofu history pull --output recovery.tfstate <N>`.
-- On GHCR, history is not pruned and `max_versions` does not bound it; any
-  missing history remains missing unless a later write publishes it.
-
-### If state was never published
-
-If the write failed before the registry accepted anything (network error, size
-limit, lock refusal), remote state remains unchanged, but an `apply` may already
-have changed infrastructure. Keep `errored.tfstate` if OpenTofu created it;
-inspect remote state and actual resources before deciding what to do. Import or
-reconcile changes that are real but absent from state. Re-run only after
-confirming no such changes remain and understanding why the write failed.
+Do not mix daemon-side encryption and the native block on the same file;
+migrate with a decrypted state or re-encrypt from scratch.
