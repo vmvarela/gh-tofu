@@ -26,10 +26,18 @@ index 82556a1f7..1085ddbf9 100644
  			return &command.ImportCommand{
  				Meta: meta,
 diff --git a/internal/backend/remote-state/oras/backend.go b/internal/backend/remote-state/oras/backend.go
-index 62f05ca6d..1d0005e36 100644
+index 62f05ca6d..8f91143e6 100644
 --- a/internal/backend/remote-state/oras/backend.go
 +++ b/internal/backend/remote-state/oras/backend.go
-@@ -51,6 +51,8 @@ type Backend struct {
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/opentofu/opentofu/internal/legacy/helper/schema"
+ 	"github.com/opentofu/opentofu/internal/logging"
+ 	"github.com/opentofu/opentofu/internal/states/remote"
++	"github.com/opentofu/opentofu/internal/states/statefile"
+ 	"github.com/opentofu/opentofu/internal/states/statemgr"
+ 	"github.com/opentofu/opentofu/version"
+ 
+@@ -51,6 +52,8 @@ type Backend struct {
  	retryCfg     RetryConfig
  	stateMaxSize int64
  
@@ -38,7 +46,7 @@ index 62f05ca6d..1d0005e36 100644
  	orasCredsPolicy cliconfigORASCredentialsPolicy
  	client          *orasstate.Client
  }
-@@ -116,6 +118,12 @@ func New(enc encryption.StateEncryption) backend.Backend {
+@@ -116,6 +119,12 @@ func New(enc encryption.StateEncryption) backend.Backend {
  				DefaultFunc: schema.EnvDefaultFunc(envVarRateBurst, 0),
  				Description: "Maximum burst size for registry requests when rate limiting is enabled. 0 defaults to 1.",
  			},
@@ -51,7 +59,7 @@ index 62f05ca6d..1d0005e36 100644
  			"max_state_size": {
  				Type:        schema.TypeInt,
  				Optional:    true,
-@@ -190,6 +198,8 @@ func (b *Backend) configure(ctx context.Context) error {
+@@ -190,6 +199,8 @@ func (b *Backend) configure(ctx context.Context) error {
  		b.retryCfg.MaxBackoff = b.retryCfg.InitialBackoff
  	}
  
@@ -60,7 +68,7 @@ index 62f05ca6d..1d0005e36 100644
  	maxStateSize := data.Get("max_state_size").(int)
  	if maxStateSize < 0 {
  		return fmt.Errorf("max_state_size must be non-negative")
-@@ -223,6 +233,7 @@ func (b *Backend) configure(ctx context.Context) error {
+@@ -223,6 +234,7 @@ func (b *Backend) configure(ctx context.Context) error {
  		CAFile:          b.caFile,
  		Compression:     b.compression == "gzip",
  		LockTTL:         b.lockTTL,
@@ -68,7 +76,7 @@ index 62f05ca6d..1d0005e36 100644
  		MaxStateSize:    b.stateMaxSize,
  		HTTPClient:      httpClient,
  		UserAgent:       httpclient.OpenTofuUserAgent(version.Version),
-@@ -250,7 +261,49 @@ func (b *Backend) StateMgr(_ context.Context, workspace string) (statemgr.Full,
+@@ -250,7 +262,72 @@ func (b *Backend) StateMgr(_ context.Context, workspace string) (statemgr.Full,
  		return nil, fmt.Errorf("backend is not configured")
  	}
  	client := &RemoteClient{client: b.client, workspace: workspace, retryCfg: b.retryCfg}
@@ -89,6 +97,29 @@ index 62f05ca6d..1d0005e36 100644
 +}
 +
 +var _ statemgr.History = (*historyState)(nil)
++var _ statemgr.Migrator = (*historyState)(nil)
++
++func (s *historyState) StateSnapshotMeta() statemgr.SnapshotMeta {
++	if meta, ok := s.Full.(statemgr.PersistentMeta); ok {
++		return meta.StateSnapshotMeta()
++	}
++	return statemgr.SnapshotMeta{}
++}
++
++func (s *historyState) StateForMigration() *statefile.File {
++	if m, ok := s.Full.(statemgr.Migrator); ok {
++		return m.StateForMigration()
++	}
++	// Full is *remote.State in practice, so Export hits its Migrator.
++	return statemgr.Export(s.Full)
++}
++
++func (s *historyState) WriteStateForMigration(f *statefile.File, force bool) error {
++	if m, ok := s.Full.(statemgr.Migrator); ok {
++		return m.WriteStateForMigration(f, force)
++	}
++	return fmt.Errorf("backend state manager does not support state migration")
++}
 +
 +func (s *historyState) ListVersions(ctx context.Context) ([]statemgr.StateVersion, error) {
 +	versions, err := s.client.ListVersions(ctx, s.workspace)
@@ -120,7 +151,7 @@ index 62f05ca6d..1d0005e36 100644
  
  func (b *Backend) Workspaces(ctx context.Context) ([]string, error) {
 diff --git a/internal/backend/remote-state/oras/client.go b/internal/backend/remote-state/oras/client.go
-index 2a8932617..452c0851d 100644
+index 965552d08..ebfef3ea7 100644
 --- a/internal/backend/remote-state/oras/client.go
 +++ b/internal/backend/remote-state/oras/client.go
 @@ -50,6 +50,7 @@ func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
