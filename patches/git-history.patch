@@ -1,0 +1,564 @@
+diff --git a/internal/backend/remote-state/git/backend.go b/internal/backend/remote-state/git/backend.go
+index f602f5353..65647b69d 100644
+--- a/internal/backend/remote-state/git/backend.go
++++ b/internal/backend/remote-state/git/backend.go
+@@ -148,7 +148,11 @@ func (b *Backend) StateMgr(_ context.Context, workspace string) (statemgr.Full,
+ 	if err := lockBranch.Validate(); err != nil {
+ 		return nil, fmt.Errorf("workspace %q produces invalid lock branch %q: %w", workspace, lockBranch, err)
+ 	}
+-	return remote.NewState(b.newClient(workspace), b.encryption), nil
++	return &historyState{
++		Full:      remote.NewState(b.newClient(workspace), b.encryption),
++		backend:   b,
++		workspace: workspace,
++	}, nil
+ }
+ 
+ func (b *Backend) Workspaces(ctx context.Context) ([]string, error) {
+diff --git a/internal/backend/remote-state/git/history.go b/internal/backend/remote-state/git/history.go
+new file mode 100644
+index 000000000..d5c1fce11
+--- /dev/null
++++ b/internal/backend/remote-state/git/history.go
+@@ -0,0 +1,169 @@
++package git
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/go-git/go-git/v5/plumbing"
++	"github.com/go-git/go-git/v5/plumbing/object"
++
++	"github.com/opentofu/opentofu/internal/states/statefile"
++	"github.com/opentofu/opentofu/internal/states/statemgr"
++)
++
++// historyState exposes retained state versions from the repository history.
++// A version is a commit in the first-parent chain from the branch tip where
++// the state blob exists and differs from the blob at its first parent;
++// commits that delete the blob are not versions. Versions are numbered
++// ascending 1..N in chain order (never by commit time). Digest, the commit
++// hash, is the stable identifier; Version is a positional ordinal that a
++// history rewrite renumbers.
++type historyState struct {
++	statemgr.Full
++	backend   *Backend
++	workspace string
++
++	store   *store
++	index   []historyEntry
++	indexed bool
++}
++
++type historyEntry struct {
++	commit    plumbing.Hash
++	committed time.Time
++	blob      plumbing.Hash
++}
++
++var _ statemgr.History = (*historyState)(nil)
++var _ statemgr.Migrator = (*historyState)(nil)
++
++func (s *historyState) StateSnapshotMeta() statemgr.SnapshotMeta {
++	if meta, ok := s.Full.(statemgr.PersistentMeta); ok {
++		return meta.StateSnapshotMeta()
++	}
++	return statemgr.SnapshotMeta{}
++}
++
++func (s *historyState) StateForMigration() *statefile.File {
++	if m, ok := s.Full.(statemgr.Migrator); ok {
++		return m.StateForMigration()
++	}
++	// Full is *remote.State in practice, so Export hits its Migrator.
++	return statemgr.Export(s.Full)
++}
++
++func (s *historyState) WriteStateForMigration(f *statefile.File, force bool) error {
++	if m, ok := s.Full.(statemgr.Migrator); ok {
++		return m.WriteStateForMigration(f, force)
++	}
++	return fmt.Errorf("backend state manager does not support state migration")
++}
++
++func (s *historyState) statePath() string {
++	return joinStatePath(s.backend.state, s.workspace+".tfstate")
++}
++
++func (s *historyState) ensureIndex(ctx context.Context) error {
++	if s.indexed {
++		return nil
++	}
++	if s.store == nil {
++		s.store = newStore(s.backend.store.repoURL, s.backend.store.auth)
++	}
++	tip, ok, err := s.store.fetchFullBranch(ctx, s.backend.ref)
++	if err != nil {
++		return err
++	}
++	if !ok {
++		s.indexed = true
++		return nil
++	}
++	path := s.statePath()
++	var entries []historyEntry
++	for h := tip; ; {
++		commit, err := object.GetCommit(s.store.storage, h)
++		if err != nil {
++			if errors.Is(err, plumbing.ErrObjectNotFound) {
++				break
++			}
++			return err
++		}
++		blob, found, err := s.store.blobHash(h, path)
++		if err != nil {
++			if errors.Is(err, plumbing.ErrObjectNotFound) {
++				break
++			}
++			return err
++		}
++		var parent plumbing.Hash
++		hasParent := len(commit.ParentHashes) > 0
++		if hasParent {
++			parent = commit.ParentHashes[0]
++		}
++		if found {
++			prevFound := false
++			var prev plumbing.Hash
++			if hasParent {
++				prev, prevFound, err = s.store.blobHash(parent, path)
++				if err != nil {
++					if errors.Is(err, plumbing.ErrObjectNotFound) {
++						break
++					}
++					return err
++				}
++			}
++			if !prevFound || prev != blob {
++				entries = append(entries, historyEntry{commit: h, committed: commit.Committer.When, blob: blob})
++			}
++		}
++		if !hasParent {
++			break
++		}
++		h = parent
++	}
++	for i, j := 0, len(entries)-1; i < j; i, j = i+1, j-1 {
++		entries[i], entries[j] = entries[j], entries[i]
++	}
++	s.index = entries
++	s.indexed = true
++	return nil
++}
++
++func (s *historyState) ListVersions(ctx context.Context) ([]statemgr.StateVersion, error) {
++	if err := s.ensureIndex(ctx); err != nil {
++		return nil, err
++	}
++	out := make([]statemgr.StateVersion, len(s.index))
++	for i, entry := range s.index {
++		out[i] = statemgr.StateVersion{
++			Version:   i + 1,
++			UpdatedAt: entry.committed,
++			Digest:    entry.commit.String(),
++		}
++	}
++	return out, nil
++}
++
++func (s *historyState) GetVersion(ctx context.Context, version int) ([]byte, error) {
++	if err := s.ensureIndex(ctx); err != nil {
++		return nil, err
++	}
++	if version < 1 || version > len(s.index) {
++		return nil, fmt.Errorf("state version %d not found (available versions: %d)", version, len(s.index))
++	}
++	entry := s.index[version-1]
++	data, found, err := s.store.readFile(entry.commit, s.statePath())
++	if err != nil {
++		return nil, err
++	}
++	if !found {
++		return nil, fmt.Errorf("state version %d has no state file", version)
++	}
++	plain, _, err := s.backend.encryption.DecryptState(data)
++	if err != nil {
++		return nil, fmt.Errorf("decrypting historical state version %d: %w", version, err)
++	}
++	return plain, nil
++}
+diff --git a/internal/backend/remote-state/git/history_test.go b/internal/backend/remote-state/git/history_test.go
+new file mode 100644
+index 000000000..fe1e3910a
+--- /dev/null
++++ b/internal/backend/remote-state/git/history_test.go
+@@ -0,0 +1,261 @@
++package git
++
++import (
++	"bytes"
++	"context"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/opentofu/opentofu/internal/states"
++	"github.com/opentofu/opentofu/internal/states/statemgr"
++)
++
++func stateHistory(t *testing.T, b *Backend, workspace string) statemgr.History {
++	t.Helper()
++	mgr, err := b.StateMgr(t.Context(), workspace)
++	if err != nil {
++		t.Fatalf("StateMgr: %v", err)
++	}
++	h, ok := mgr.(statemgr.History)
++	if !ok {
++		t.Fatalf("StateMgr returned %T, want statemgr.History", mgr)
++	}
++	return h
++}
++
++func putState(t *testing.T, ctx context.Context, b *Backend, workspace string, data []byte) {
++	t.Helper()
++	c := b.newClient(workspace)
++	if _, err := c.Get(ctx); err != nil {
++		t.Fatalf("Get: %v", err)
++	}
++	if err := c.Put(ctx, data); err != nil {
++		t.Fatalf("Put: %v", err)
++	}
++}
++
++func TestHistoryStatePreservesLineageAndSerial(t *testing.T) {
++	ctx := t.Context()
++	b := testBackend(t, newBareRepo(t), nil)
++	mgr, err := b.StateMgr(ctx, "default")
++	if err != nil {
++		t.Fatalf("StateMgr: %v", err)
++	}
++	if err := mgr.RefreshState(ctx); err != nil {
++		t.Fatalf("RefreshState: %v", err)
++	}
++	if err := mgr.WriteState(states.NewState()); err != nil {
++		t.Fatalf("WriteState: %v", err)
++	}
++	if err := mgr.PersistState(ctx, nil); err != nil {
++		t.Fatalf("PersistState: %v", err)
++	}
++
++	meta := mgr.(statemgr.PersistentMeta).StateSnapshotMeta()
++	if meta.Lineage == "" {
++		t.Fatal("StateSnapshotMeta().Lineage is empty")
++	}
++	if meta.Serial < 1 {
++		t.Fatalf("StateSnapshotMeta().Serial = %d, want >= 1", meta.Serial)
++	}
++	exported := statemgr.Export(mgr)
++	if exported.Lineage != meta.Lineage {
++		t.Fatalf("Export lineage = %q, want %q", exported.Lineage, meta.Lineage)
++	}
++	if exported.Serial < 1 {
++		t.Fatalf("Export serial = %d, want >= 1", exported.Serial)
++	}
++}
++
++func TestHistoryTwoVersions(t *testing.T) {
++	ctx := t.Context()
++	b := testBackend(t, newBareRepo(t), nil)
++	putState(t, ctx, b, "default", []byte("v1"))
++	putState(t, ctx, b, "default", []byte("v2"))
++
++	h := stateHistory(t, b, "default")
++	versions, err := h.ListVersions(ctx)
++	if err != nil {
++		t.Fatalf("ListVersions: %v", err)
++	}
++	if len(versions) != 2 {
++		t.Fatalf("ListVersions returned %d versions, want 2", len(versions))
++	}
++	if versions[0].Version != 1 || versions[1].Version != 2 {
++		t.Fatalf("versions = %+v, want ascending 1,2", versions)
++	}
++	if versions[0].Digest == "" || versions[1].Digest == "" || versions[0].Digest == versions[1].Digest {
++		t.Fatalf("digests = %q, %q; want non-empty and distinct", versions[0].Digest, versions[1].Digest)
++	}
++	for i, want := range [][]byte{[]byte("v1"), []byte("v2")} {
++		got, err := h.GetVersion(ctx, i+1)
++		if err != nil {
++			t.Fatalf("GetVersion(%d): %v", i+1, err)
++		}
++		if !bytes.Equal(got, want) {
++			t.Fatalf("GetVersion(%d) = %q, want %q", i+1, got, want)
++		}
++	}
++	if _, err := h.GetVersion(ctx, 3); err == nil {
++		t.Fatal("GetVersion(3) succeeded out of range")
++	}
++}
++
++func TestHistoryEmptyRepo(t *testing.T) {
++	ctx := t.Context()
++	b := testBackend(t, newBareRepo(t), nil)
++	h := stateHistory(t, b, "default")
++	versions, err := h.ListVersions(ctx)
++	if err != nil {
++		t.Fatalf("ListVersions: %v", err)
++	}
++	if len(versions) != 0 {
++		t.Fatalf("ListVersions = %+v, want empty", versions)
++	}
++	if _, err := h.GetVersion(ctx, 1); err == nil {
++		t.Fatal("GetVersion(1) succeeded on empty repo")
++	}
++}
++
++func runGit(t *testing.T, dir string, args ...string) {
++	t.Helper()
++	cmd := exec.Command("git", args...)
++	cmd.Dir = dir
++	out, err := cmd.CombinedOutput()
++	if err != nil {
++		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
++	}
++}
++
++func TestHistoryMergeFirstParent(t *testing.T) {
++	ctx := t.Context()
++	bare := filepath.Join(t.TempDir(), "bare.git")
++	work := filepath.Join(t.TempDir(), "work")
++	runGit(t, filepath.Dir(bare), "init", "--bare", bare)
++	runGit(t, filepath.Dir(work), "init", "-b", "main", work)
++	runGit(t, work, "config", "user.name", "Test")
++	runGit(t, work, "config", "user.email", "test@example.com")
++	runGit(t, work, "remote", "add", "origin", bare)
++
++	write := func(rel, content string) {
++		t.Helper()
++		p := filepath.Join(work, rel)
++		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
++			t.Fatalf("mkdir: %v", err)
++		}
++		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
++			t.Fatalf("write %s: %v", rel, err)
++		}
++		runGit(t, work, "add", rel)
++		runGit(t, work, "commit", "-m", "update "+rel)
++	}
++
++	write("tfstate/default.tfstate", "v1")
++	write("tfstate/default.tfstate", "v2")
++	runGit(t, work, "checkout", "-b", "side")
++	write("other.txt", "side")
++	runGit(t, work, "checkout", "main")
++	runGit(t, work, "merge", "--no-ff", "side", "-m", "Merge side")
++	write("tfstate/default.tfstate", "v3")
++	runGit(t, work, "push", "origin", "main")
++
++	b := testBackend(t, "file://"+bare, nil)
++	h := stateHistory(t, b, "default")
++	versions, err := h.ListVersions(ctx)
++	if err != nil {
++		t.Fatalf("ListVersions: %v", err)
++	}
++	if len(versions) != 3 {
++		t.Fatalf("ListVersions returned %d versions, want 3: %+v", len(versions), versions)
++	}
++	for i, want := range []string{"v1", "v2", "v3"} {
++		got, err := h.GetVersion(ctx, i+1)
++		if err != nil {
++			t.Fatalf("GetVersion(%d): %v", i+1, err)
++		}
++		if string(got) != want {
++			t.Fatalf("GetVersion(%d) = %q, want %q", i+1, got, want)
++		}
++	}
++}
++
++func TestHistoryAfterDelete(t *testing.T) {
++	ctx := t.Context()
++	b := testBackend(t, newBareRepo(t), nil)
++	putState(t, ctx, b, "default", []byte("v1"))
++	putState(t, ctx, b, "default", []byte("v2"))
++
++	c := b.newClient("default")
++	if _, err := c.Get(ctx); err != nil {
++		t.Fatalf("Get before delete: %v", err)
++	}
++	if err := c.Delete(ctx); err != nil {
++		t.Fatalf("Delete: %v", err)
++	}
++
++	h := stateHistory(t, b, "default")
++	versions, err := h.ListVersions(ctx)
++	if err != nil {
++		t.Fatalf("ListVersions after delete: %v", err)
++	}
++	if len(versions) != 2 {
++		t.Fatalf("ListVersions after delete returned %d versions, want 2", len(versions))
++	}
++	if versions[0].Version != 1 || versions[1].Version != 2 {
++		t.Fatalf("versions after delete = %+v, want 1,2", versions)
++	}
++	for i, want := range []string{"v1", "v2"} {
++		got, err := h.GetVersion(ctx, i+1)
++		if err != nil || string(got) != want {
++			t.Fatalf("GetVersion(%d) after delete = %q, %v; want %q", i+1, got, err, want)
++		}
++	}
++
++	putState(t, ctx, b, "default", []byte("v3"))
++	h2 := stateHistory(t, b, "default")
++	versions, err = h2.ListVersions(ctx)
++	if err != nil {
++		t.Fatalf("ListVersions after rewrite: %v", err)
++	}
++	if len(versions) != 3 {
++		t.Fatalf("ListVersions after rewrite returned %d versions, want 3", len(versions))
++	}
++	got, err := h2.GetVersion(ctx, 3)
++	if err != nil || string(got) != "v3" {
++		t.Fatalf("GetVersion(3) = %q, %v; want v3", got, err)
++	}
++}
++
++func TestHistoryIndexMemoized(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++	dir := strings.TrimPrefix(url, "file://")
++	b := testBackend(t, url, nil)
++	putState(t, ctx, b, "default", []byte("v1"))
++	putState(t, ctx, b, "default", []byte("v2"))
++
++	h := stateHistory(t, b, "default")
++	first, err := h.ListVersions(ctx)
++	if err != nil || len(first) != 2 {
++		t.Fatalf("first ListVersions = %+v, %v; want 2 versions", first, err)
++	}
++
++	if err := os.RemoveAll(dir); err != nil {
++		t.Fatalf("removing remote repo: %v", err)
++	}
++
++	second, err := h.ListVersions(ctx)
++	if err != nil {
++		t.Fatalf("second ListVersions after remote removal: %v", err)
++	}
++	if len(second) != len(first) {
++		t.Fatalf("second ListVersions = %+v, want %+v", second, first)
++	}
++	got, err := h.GetVersion(ctx, 1)
++	if err != nil || string(got) != "v1" {
++		t.Fatalf("GetVersion(1) after remote removal = %q, %v; want v1", got, err)
++	}
++}
+diff --git a/internal/backend/remote-state/git/store.go b/internal/backend/remote-state/git/store.go
+index 19a74ebd1..487baee8b 100644
+--- a/internal/backend/remote-state/git/store.go
++++ b/internal/backend/remote-state/git/store.go
+@@ -66,6 +66,77 @@ func (s *store) fetchRef(ctx context.Context, branch string) (plumbing.Hash, boo
+ 	return ref.Hash(), true, nil
+ }
+ 
++func (s *store) fetchFullBranch(ctx context.Context, branch string) (plumbing.Hash, bool, error) {
++	auth, err := s.auth(ctx)
++	if err != nil {
++		return plumbing.ZeroHash, false, err
++	}
++	local := plumbing.NewRemoteReferenceName("origin", branch)
++	spec := config.RefSpec("+refs/heads/" + branch + ":" + local.String())
++	err = s.remote.FetchContext(ctx, &gogit.FetchOptions{
++		RemoteName: "origin",
++		RefSpecs:   []config.RefSpec{spec},
++		Auth:       auth,
++	})
++	if err != nil && !errors.Is(err, gogit.NoErrAlreadyUpToDate) {
++		if errors.Is(err, transport.ErrEmptyRemoteRepository) {
++			return plumbing.ZeroHash, false, nil
++		}
++		var noMatch gogit.NoMatchingRefSpecError
++		if errors.As(err, &noMatch) {
++			return plumbing.ZeroHash, false, nil
++		}
++		return plumbing.ZeroHash, false, err
++	}
++	ref, err := s.storage.Reference(local)
++	if err != nil {
++		if errors.Is(err, plumbing.ErrReferenceNotFound) {
++			return plumbing.ZeroHash, false, nil
++		}
++		return plumbing.ZeroHash, false, err
++	}
++	return ref.Hash(), true, nil
++}
++
++func (s *store) blobHash(commitHash plumbing.Hash, p string) (plumbing.Hash, bool, error) {
++	commit, err := object.GetCommit(s.storage, commitHash)
++	if err != nil {
++		return plumbing.ZeroHash, false, err
++	}
++	tree, err := object.GetTree(s.storage, commit.TreeHash)
++	if err != nil {
++		return plumbing.ZeroHash, false, err
++	}
++	parts := strings.Split(p, "/")
++	for i, part := range parts {
++		idx := -1
++		for j := range tree.Entries {
++			if tree.Entries[j].Name == part {
++				idx = j
++				break
++			}
++		}
++		if idx < 0 {
++			return plumbing.ZeroHash, false, nil
++		}
++		entry := tree.Entries[idx]
++		if i == len(parts)-1 {
++			if entry.Mode == filemode.Dir {
++				return plumbing.ZeroHash, false, nil
++			}
++			return entry.Hash, true, nil
++		}
++		if entry.Mode != filemode.Dir {
++			return plumbing.ZeroHash, false, nil
++		}
++		tree, err = object.GetTree(s.storage, entry.Hash)
++		if err != nil {
++			return plumbing.ZeroHash, false, err
++		}
++	}
++	return plumbing.ZeroHash, false, nil
++}
++
+ func (s *store) readFile(commitHash plumbing.Hash, p string) ([]byte, bool, error) {
+ 	commit, err := object.GetCommit(s.storage, commitHash)
+ 	if err != nil {
+diff --git a/internal/command/history.go b/internal/command/history.go
+index bb99faeb6..3aa25ccbb 100644
+--- a/internal/command/history.go
++++ b/internal/command/history.go
+@@ -18,15 +18,16 @@ import (
+ func HistoryCommander() Command {
+ 	return Command{
+ 		Name:     "history",
+-		Short:    "Inspect retained ORAS state history",
++		Short:    "Inspect retained state history",
+ 		Long:     "Inspect retained state versions when the active backend exposes the optional read-only history capability.",
+ 		Commands: []Command{HistoryListCommander(), HistoryShowCommander(), HistoryPullCommander()},
+ 	}
+ }
++
+ type HistoryCommand struct{}
+ 
+ func (c *HistoryCommand) Run(_ []string) int { return cli.RunResultHelp }
+-func (c *HistoryCommand) Synopsis() string   { return "Inspect retained ORAS state history" }
++func (c *HistoryCommand) Synopsis() string   { return "Inspect retained state history" }
+ func (c *HistoryCommand) Help() string {
+ 	return strings.TrimSpace(`
+ Usage: tofu [global options] history <subcommand> [options]

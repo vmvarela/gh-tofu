@@ -1,0 +1,1709 @@
+diff --git a/internal/backend/init/init.go b/internal/backend/init/init.go
+index fb4c99d69..c73198454 100644
+--- a/internal/backend/init/init.go
++++ b/internal/backend/init/init.go
+@@ -20,6 +20,7 @@ import (
+ 	backendConsul "github.com/opentofu/opentofu/internal/backend/remote-state/consul"
+ 	backendCos "github.com/opentofu/opentofu/internal/backend/remote-state/cos"
+ 	backendGCS "github.com/opentofu/opentofu/internal/backend/remote-state/gcs"
++	backendGit "github.com/opentofu/opentofu/internal/backend/remote-state/git"
+ 	backendHTTP "github.com/opentofu/opentofu/internal/backend/remote-state/http"
+ 	backendInmem "github.com/opentofu/opentofu/internal/backend/remote-state/inmem"
+ 	backendKubernetes "github.com/opentofu/opentofu/internal/backend/remote-state/kubernetes"
+@@ -81,6 +82,7 @@ func Init(services *disco.Disco) {
+ 		"consul":     func(enc encryption.StateEncryption) backend.Backend { return backendConsul.New(enc) },
+ 		"cos":        func(enc encryption.StateEncryption) backend.Backend { return backendCos.New(enc) },
+ 		"gcs":        func(enc encryption.StateEncryption) backend.Backend { return backendGCS.New(enc) },
++		"git":        func(enc encryption.StateEncryption) backend.Backend { return backendGit.New(enc) },
+ 		"http":       func(enc encryption.StateEncryption) backend.Backend { return backendHTTP.New(enc) },
+ 		"inmem":      func(enc encryption.StateEncryption) backend.Backend { return backendInmem.New(enc) },
+ 		"kubernetes": func(enc encryption.StateEncryption) backend.Backend { return backendKubernetes.New(enc) },
+diff --git a/internal/backend/remote-state/git/auth.go b/internal/backend/remote-state/git/auth.go
+new file mode 100644
+index 000000000..3aba71a99
+--- /dev/null
++++ b/internal/backend/remote-state/git/auth.go
+@@ -0,0 +1,180 @@
++package git
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/go-git/go-git/v5/plumbing/transport"
++	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
++	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
++	sshagent "github.com/xanzy/ssh-agent"
++	"golang.org/x/crypto/ssh"
++)
++
++var ghAuthTokenTimeout = 10 * time.Second
++
++func authenticate(ctx context.Context, info repoInfo, insecureHostKey bool) (transport.AuthMethod, error) {
++	switch info.kind {
++	case repoLocal, repoFile:
++		return nil, nil
++	case repoHTTPS:
++		return authenticateHTTPS(ctx, info)
++	case repoSSH:
++		return authenticateSSH(info, insecureHostKey)
++	default:
++		return nil, fmt.Errorf("unsupported repository type")
++	}
++}
++
++func authenticateHTTPS(ctx context.Context, info repoInfo) (transport.AuthMethod, error) {
++	password, err := httpsPassword(ctx, info.host)
++	if err != nil {
++		return nil, err
++	}
++	username := strings.TrimSpace(os.Getenv("GIT_USERNAME"))
++	if password == "" {
++		return nil, nil
++	}
++	if username == "" {
++		if info.host != "github.com" {
++			return nil, fmt.Errorf("set GIT_USERNAME for %s when using HTTPS credentials", info.host)
++		}
++		username = "x-access-token"
++	}
++	return &githttp.BasicAuth{Username: username, Password: password}, nil
++}
++
++func httpsPassword(ctx context.Context, host string) (string, error) {
++	if p := strings.TrimSpace(os.Getenv("GIT_PASSWORD")); p != "" {
++		return p, nil
++	}
++	if file := strings.TrimSpace(os.Getenv("GIT_PASSWORD_FILE")); file != "" {
++		data, err := os.ReadFile(file)
++		if err != nil {
++			return "", fmt.Errorf("reading GIT_PASSWORD_FILE: %w", err)
++		}
++		if p := strings.TrimSpace(string(data)); p != "" {
++			return p, nil
++		}
++	}
++	if host != "github.com" {
++		return "", nil
++	}
++	if t := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); t != "" {
++		return t, nil
++	}
++	if file := strings.TrimSpace(os.Getenv("GITHUB_TOKEN_FILE")); file != "" {
++		data, err := os.ReadFile(file)
++		if err != nil {
++			return "", fmt.Errorf("reading GITHUB_TOKEN_FILE: %w", err)
++		}
++		if t := strings.TrimSpace(string(data)); t != "" {
++			return t, nil
++		}
++	}
++	if t := strings.TrimSpace(os.Getenv("GH_TOKEN")); t != "" {
++		return t, nil
++	}
++	if t, err := ghAuthToken(ctx); err == nil && t != "" {
++		return t, nil
++	}
++	return "", nil
++}
++
++func ghAuthToken(ctx context.Context) (string, error) {
++	exe, err := exec.LookPath("gh")
++	if err != nil {
++		return "", fmt.Errorf("gh CLI not found")
++	}
++	tctx, cancel := context.WithTimeout(ctx, ghAuthTokenTimeout)
++	defer cancel()
++	cmd := exec.CommandContext(tctx, exe, "auth", "token", "--hostname", "github.com")
++	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
++	cmd.WaitDelay = time.Second
++	out, err := cmd.Output()
++	if errors.Is(tctx.Err(), context.DeadlineExceeded) {
++		return "", fmt.Errorf("gh auth token timed out after %s", ghAuthTokenTimeout)
++	}
++	if err != nil {
++		return "", fmt.Errorf("gh auth token failed")
++	}
++	token := strings.TrimSpace(string(out))
++	if token == "" {
++		return "", fmt.Errorf("gh auth token returned no token")
++	}
++	return token, nil
++}
++
++func authenticateSSH(info repoInfo, insecureHostKey bool) (transport.AuthMethod, error) {
++	user := info.user
++	if user == "" {
++		user = "git"
++	}
++	agentNote := "SSH_AUTH_SOCK is not set"
++	if os.Getenv("SSH_AUTH_SOCK") != "" {
++		agentClient, conn, err := sshagent.New()
++		if err != nil {
++			agentNote = fmt.Sprintf("SSH agent unavailable: %v", err)
++		} else {
++			// Bound the inspection so a hung agent cannot hang the command.
++			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
++			keys, listErr := agentClient.List()
++			conn.Close()
++			switch {
++			case listErr != nil:
++				agentNote = fmt.Sprintf("SSH agent could not list identities: %v", listErr)
++			case len(keys) == 0:
++				agentNote = "SSH agent has no identities"
++			default:
++				auth, err := gitssh.NewSSHAgentAuth(user)
++				if err != nil {
++					agentNote = fmt.Sprintf("SSH agent auth unavailable: %v", err)
++					break
++				}
++				if insecureHostKey {
++					auth.HostKeyCallback = ssh.InsecureIgnoreHostKey()
++				}
++				return auth, nil
++			}
++		}
++	}
++	keyPath := strings.TrimSpace(os.Getenv("SSH_PRIVATE_KEY"))
++	if keyPath == "" {
++		if home, err := os.UserHomeDir(); err == nil {
++			candidate := filepath.Join(home, ".ssh", "id_rsa")
++			if _, statErr := os.Stat(candidate); statErr == nil {
++				keyPath = candidate
++			}
++		}
++	} else if strings.HasPrefix(keyPath, "~/") {
++		if home, err := os.UserHomeDir(); err == nil {
++			keyPath = filepath.Join(home, keyPath[2:])
++		}
++	}
++	if keyPath == "" {
++		return nil, fmt.Errorf("no SSH authentication method available: %s and no private key found (set SSH_PRIVATE_KEY or ~/.ssh/id_rsa)", agentNote)
++	}
++	pemBytes, err := os.ReadFile(keyPath)
++	if err != nil {
++		return nil, fmt.Errorf("reading SSH private key %q: %w", keyPath, err)
++	}
++	signer, err := ssh.ParsePrivateKey(pemBytes)
++	if err != nil {
++		var missing *ssh.PassphraseMissingError
++		if errors.As(err, &missing) {
++			return nil, fmt.Errorf("SSH private key %q is encrypted with a passphrase; load it into ssh-agent and set SSH_AUTH_SOCK", keyPath)
++		}
++		return nil, fmt.Errorf("parsing SSH private key %q: %w", keyPath, err)
++	}
++	auth := &gitssh.PublicKeys{User: user, Signer: signer}
++	if insecureHostKey {
++		auth.HostKeyCallback = ssh.InsecureIgnoreHostKey()
++	}
++	return auth, nil
++}
+diff --git a/internal/backend/remote-state/git/backend.go b/internal/backend/remote-state/git/backend.go
+new file mode 100644
+index 000000000..f602f5353
+--- /dev/null
++++ b/internal/backend/remote-state/git/backend.go
+@@ -0,0 +1,351 @@
++package git
++
++import (
++	"context"
++	"fmt"
++	"net/url"
++	"path"
++	"sort"
++	"strings"
++	"unicode"
++
++	"github.com/go-git/go-git/v5/plumbing"
++	"github.com/go-git/go-git/v5/plumbing/transport"
++
++	"github.com/opentofu/opentofu/internal/backend"
++	"github.com/opentofu/opentofu/internal/encryption"
++	"github.com/opentofu/opentofu/internal/legacy/helper/schema"
++	"github.com/opentofu/opentofu/internal/states/remote"
++	"github.com/opentofu/opentofu/internal/states/statemgr"
++)
++
++const (
++	envVarMaxStateSize  = "TF_BACKEND_GIT_MAX_STATE_SIZE"
++	defaultMaxStateSize = 256 << 20
++)
++
++// Backend stores OpenTofu state in a Git repository.
++//
++// A Backend shares one in-memory *store across all its RemoteClients without a
++// mutex, so it is not safe for concurrent use; the OpenTofu CLI uses it
++// sequentially per workspace.
++type Backend struct {
++	*schema.Backend
++	encryption encryption.StateEncryption
++
++	repository      string
++	repo            repoInfo
++	ref             string
++	state           string
++	stateMaxSize    int64
++	insecureHostKey bool
++	store           *store
++}
++
++func New(enc encryption.StateEncryption) backend.Backend {
++	s := &schema.Backend{
++		Schema: map[string]*schema.Schema{
++			"repository": {
++				Type:        schema.TypeString,
++				Required:    true,
++				Description: "Git repository URL: https://, ssh://, scp-like git@host:path, file:// or a local path. Must be set in the backend block; environment variables are not read.",
++			},
++			"ref": {
++				Type:        schema.TypeString,
++				Optional:    true,
++				Default:     "main",
++				Description: "Branch that stores the state files.",
++			},
++			"state": {
++				Type:        schema.TypeString,
++				Optional:    true,
++				Default:     "tfstate",
++				Description: "Prefix inside the repository where state files are stored.",
++			},
++			"max_state_size": {
++				Type:        schema.TypeInt,
++				Optional:    true,
++				DefaultFunc: schema.EnvDefaultFunc(envVarMaxStateSize, 0),
++				Description: "Maximum state size in bytes. 0 uses the 256 MiB default.",
++			},
++			"insecure_host_key": {
++				Type:        schema.TypeBool,
++				Optional:    true,
++				Default:     false,
++				Description: "Skip SSH host key verification.",
++			},
++		},
++	}
++
++	b := &Backend{Backend: s, encryption: enc}
++	b.Backend.ConfigureFunc = b.configure
++	return b
++}
++
++func (b *Backend) configure(ctx context.Context) error {
++	data := schema.FromContextBackendConfig(ctx)
++
++	repository := data.Get("repository").(string)
++	info, err := parseRepository(repository)
++	if err != nil {
++		return err
++	}
++
++	ref := data.Get("ref").(string)
++	if err := validateRef(ref); err != nil {
++		return err
++	}
++	if err := plumbing.NewBranchReferenceName(ref).Validate(); err != nil {
++		return fmt.Errorf("invalid ref %q: %w", ref, err)
++	}
++
++	state, err := normalizeState(data.Get("state").(string))
++	if err != nil {
++		return err
++	}
++	lockBranch := plumbing.NewBranchReferenceName(lockBranchName(state, backend.DefaultStateName))
++	if err := lockBranch.Validate(); err != nil {
++		return fmt.Errorf("state %q produces invalid lock branch %q: %w", state, lockBranch, err)
++	}
++
++	maxStateSize := data.Get("max_state_size").(int)
++	if maxStateSize < 0 {
++		return fmt.Errorf("max_state_size must be non-negative")
++	}
++	if maxStateSize == 0 {
++		maxStateSize = defaultMaxStateSize
++	}
++
++	insecure := data.Get("insecure_host_key").(bool)
++
++	b.repository = repository
++	b.repo = info
++	b.ref = ref
++	b.state = state
++	b.stateMaxSize = int64(maxStateSize)
++	b.insecureHostKey = insecure
++	b.store = newStore(repository, func(ctx context.Context) (transport.AuthMethod, error) {
++		return authenticate(ctx, info, insecure)
++	})
++	return nil
++}
++
++func (b *Backend) newClient(workspace string) *RemoteClient {
++	return &RemoteClient{
++		store:        b.store,
++		workspace:    workspace,
++		state:        b.state,
++		ref:          b.ref,
++		maxStateSize: b.stateMaxSize,
++	}
++}
++
++func (b *Backend) StateMgr(_ context.Context, workspace string) (statemgr.Full, error) {
++	if b.store == nil {
++		return nil, fmt.Errorf("backend is not configured")
++	}
++	lockBranch := plumbing.NewBranchReferenceName(lockBranchName(b.state, workspace))
++	if err := lockBranch.Validate(); err != nil {
++		return nil, fmt.Errorf("workspace %q produces invalid lock branch %q: %w", workspace, lockBranch, err)
++	}
++	return remote.NewState(b.newClient(workspace), b.encryption), nil
++}
++
++func (b *Backend) Workspaces(ctx context.Context) ([]string, error) {
++	if b.store == nil {
++		return nil, fmt.Errorf("backend is not configured")
++	}
++	names := map[string]bool{backend.DefaultStateName: true}
++	tip, ok, err := b.store.fetchRef(ctx, b.ref)
++	if err != nil {
++		return nil, err
++	}
++	if ok {
++		found, err := b.store.listDirFiles(tip, b.state)
++		if err != nil {
++			return nil, err
++		}
++		for _, name := range found {
++			names[name] = true
++		}
++	}
++	out := make([]string, 0, len(names))
++	for name := range names {
++		out = append(out, name)
++	}
++	sort.Strings(out)
++	return out, nil
++}
++
++func (b *Backend) WorkspaceExists(ctx context.Context, name string) (bool, error) {
++	if b.store == nil {
++		return false, fmt.Errorf("backend is not configured")
++	}
++	if name == backend.DefaultStateName {
++		return true, nil
++	}
++	if name == "" {
++		return false, nil
++	}
++	tip, ok, err := b.store.fetchRef(ctx, b.ref)
++	if err != nil {
++		return false, err
++	}
++	if !ok {
++		return false, nil
++	}
++	_, found, err := b.store.readFile(tip, joinStatePath(b.state, name+".tfstate"))
++	if err != nil {
++		return false, err
++	}
++	return found, nil
++}
++
++func (b *Backend) DeleteWorkspace(ctx context.Context, name string, _ bool) error {
++	if b.store == nil {
++		return fmt.Errorf("backend is not configured")
++	}
++	if name == backend.DefaultStateName || name == "" {
++		return fmt.Errorf("can't delete default state")
++	}
++	return b.newClient(name).deleteState(ctx, fmt.Sprintf("Delete workspace %q", name))
++}
++
++type repoKind int
++
++const (
++	repoLocal repoKind = iota
++	repoFile
++	repoHTTPS
++	repoSSH
++)
++
++type repoInfo struct {
++	raw  string
++	kind repoKind
++	host string
++	user string
++}
++
++func parseRepository(raw string) (repoInfo, error) {
++	if raw == "" {
++		return repoInfo{}, fmt.Errorf("repository must not be empty; set it in the backend block")
++	}
++	if strings.Contains(raw, "://") {
++		u, err := url.Parse(raw)
++		if err != nil {
++			return repoInfo{}, fmt.Errorf("invalid repository URL %q: %w", raw, err)
++		}
++		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
++			return repoInfo{}, fmt.Errorf("repository URL must not contain a query or fragment")
++		}
++		info := repoInfo{raw: raw, host: strings.ToLower(u.Hostname())}
++		switch u.Scheme {
++		case "https":
++			if u.User != nil {
++				return repoInfo{}, fmt.Errorf("repository URL must not embed credentials; use GIT_USERNAME and GIT_PASSWORD")
++			}
++			if info.host == "" || strings.Trim(u.Path, "/") == "" {
++				return repoInfo{}, fmt.Errorf("repository URL must include a host and path")
++			}
++			info.kind = repoHTTPS
++		case "ssh":
++			if info.host == "" || strings.Trim(u.Path, "/") == "" {
++				return repoInfo{}, fmt.Errorf("repository URL must include a host and path")
++			}
++			if u.User != nil {
++				info.user = u.User.Username()
++			}
++			info.kind = repoSSH
++		case "file":
++			if u.Path == "" {
++				return repoInfo{}, fmt.Errorf("file repository URL must include a path")
++			}
++			if u.User != nil {
++				return repoInfo{}, fmt.Errorf("file repository URL must not contain credentials")
++			}
++			info.kind = repoFile
++		default:
++			return repoInfo{}, fmt.Errorf("unsupported repository URL scheme %q", u.Scheme)
++		}
++		return info, nil
++	}
++
++	if idx := strings.Index(raw, ":"); idx > 0 && !strings.Contains(raw[:idx], "/") {
++		left, rest := raw[:idx], raw[idx+1:]
++		if rest == "" {
++			return repoInfo{}, fmt.Errorf("repository must include a path")
++		}
++		info := repoInfo{raw: raw, kind: repoSSH}
++		if at := strings.LastIndex(left, "@"); at >= 0 {
++			info.user = left[:at]
++			info.host = left[at+1:]
++		} else {
++			info.host = left
++		}
++		if info.host == "" {
++			return repoInfo{}, fmt.Errorf("repository must include a host")
++		}
++		return info, nil
++	}
++
++	return repoInfo{raw: raw, kind: repoLocal}, nil
++}
++
++func validateRef(ref string) error {
++	if ref == "" {
++		return fmt.Errorf("ref must not be empty")
++	}
++	if strings.HasPrefix(ref, "refs/heads/") {
++		return fmt.Errorf("ref %q must be a branch name without the refs/heads/ prefix", ref)
++	}
++	if strings.HasPrefix(ref, "locks/") {
++		return fmt.Errorf("ref %q must not use the reserved locks/ prefix", ref)
++	}
++	if strings.IndexFunc(ref, unicode.IsSpace) >= 0 {
++		return fmt.Errorf("ref %q must not contain whitespace", ref)
++	}
++	if strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.HasPrefix(ref, ".") || strings.HasSuffix(ref, ".") {
++		return fmt.Errorf("ref %q must not start or end with %q or %q", ref, "/", ".")
++	}
++	if strings.Contains(ref, "..") {
++		return fmt.Errorf("ref %q must not contain %q", ref, "..")
++	}
++	for _, part := range strings.Split(ref, "/") {
++		if part == "" {
++			return fmt.Errorf("ref %q must not contain empty path components", ref)
++		}
++		if strings.HasSuffix(part, ".lock") {
++			return fmt.Errorf("ref %q must not have a component ending in .lock", ref)
++		}
++	}
++	return nil
++}
++
++func normalizeState(state string) (string, error) {
++	if state == "" || state == "." {
++		return "", nil
++	}
++	if path.IsAbs(state) || strings.HasPrefix(state, "/") {
++		return "", fmt.Errorf("state must be a relative path")
++	}
++	if strings.HasSuffix(state, "/") {
++		return "", fmt.Errorf("state must not end with a slash")
++	}
++	if strings.Contains(state, "..") {
++		return "", fmt.Errorf("state must not contain %q", "..")
++	}
++	if path.Clean(state) != state {
++		return "", fmt.Errorf("state %q must be a clean relative path", state)
++	}
++	return state, nil
++}
++
++func joinStatePath(state, name string) string {
++	if state == "" {
++		return name
++	}
++	return state + "/" + name
++}
++
++var _ backend.WorkspaceExistence = (*Backend)(nil)
+diff --git a/internal/backend/remote-state/git/backend_test.go b/internal/backend/remote-state/git/backend_test.go
+new file mode 100644
+index 000000000..14e4fbb50
+--- /dev/null
++++ b/internal/backend/remote-state/git/backend_test.go
+@@ -0,0 +1,180 @@
++package git
++
++import (
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/pem"
++	"errors"
++	"net"
++	"os"
++	"path/filepath"
++	"testing"
++
++	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
++	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
++	"golang.org/x/crypto/ssh"
++	"golang.org/x/crypto/ssh/agent"
++
++	"github.com/opentofu/opentofu/internal/backend"
++	"github.com/opentofu/opentofu/internal/encryption"
++)
++
++func validateConfig(t *testing.T, cfg map[string]any) error {
++	t.Helper()
++	_, _, errs := backend.TestBackendConfigWarningsAndErrors(t, New(encryption.StateEncryptionDisabled()), backend.TestWrapConfig(cfg))
++	if len(errs) == 0 {
++		return nil
++	}
++	return errors.Join(errs...)
++}
++
++func TestBackendConfigValidation(t *testing.T) {
++	good := "file:///tmp/repo"
++	for _, tc := range []struct {
++		name string
++		cfg  map[string]any
++	}{
++		{"https userinfo", map[string]any{"repository": "https://user:pass@example.com/org/repo.git"}},
++		{"https query", map[string]any{"repository": "https://example.com/org/repo.git?a=b"}},
++		{"https fragment", map[string]any{"repository": "https://example.com/org/repo.git#main"}},
++		{"empty repository", map[string]any{"repository": ""}},
++		{"unsupported scheme", map[string]any{"repository": "http://example.com/org/repo.git"}},
++		{"ref dotdot", map[string]any{"repository": good, "ref": "../x"}},
++		{"ref lock", map[string]any{"repository": good, "ref": "a.lock"}},
++		{"ref prefix", map[string]any{"repository": good, "ref": "refs/heads/main"}},
++		{"ref empty", map[string]any{"repository": good, "ref": ""}},
++		{"ref space", map[string]any{"repository": good, "ref": "my branch"}},
++		{"ref leading dot", map[string]any{"repository": good, "ref": ".hidden"}},
++		{"ref leading dot component", map[string]any{"repository": good, "ref": "a/.hidden"}},
++		{"ref locks prefix", map[string]any{"repository": good, "ref": "locks/x"}},
++		{"ref trailing slash", map[string]any{"repository": good, "ref": "main/"}},
++		{"state dotdot", map[string]any{"repository": good, "state": "../x"}},
++		{"state absolute", map[string]any{"repository": good, "state": "/abs"}},
++		{"state trailing slash", map[string]any{"repository": good, "state": "foo/"}},
++		{"state lock suffix", map[string]any{"repository": good, "state": "foo.lock"}},
++		{"state hidden", map[string]any{"repository": good, "state": ".foo"}},
++		{"state hidden component", map[string]any{"repository": good, "state": "a/.foo"}},
++	} {
++		if err := validateConfig(t, tc.cfg); err == nil {
++			t.Errorf("%s: expected validation error", tc.name)
++		}
++	}
++	if err := validateConfig(t, map[string]any{"repository": good, "ref": "feature/state", "state": "env/prod"}); err != nil {
++		t.Fatalf("valid config rejected: %v", err)
++	}
++	if err := validateConfig(t, map[string]any{"repository": "git@github.com:org/repo.git"}); err != nil {
++		t.Fatalf("scp-like repository rejected: %v", err)
++	}
++}
++
++func TestBackendConfigDefaults(t *testing.T) {
++	b := testBackend(t, "file:///tmp/repo", nil)
++	if b.ref != "main" {
++		t.Errorf("ref = %q, want main", b.ref)
++	}
++	if b.state != "tfstate" {
++		t.Errorf("state = %q, want tfstate", b.state)
++	}
++	if b.stateMaxSize != defaultMaxStateSize {
++		t.Errorf("stateMaxSize = %d, want %d", b.stateMaxSize, defaultMaxStateSize)
++	}
++	if b.insecureHostKey {
++		t.Error("insecureHostKey = true, want false")
++	}
++}
++
++func TestAuthenticateHTTPS(t *testing.T) {
++	t.Setenv("PATH", t.TempDir())
++	t.Setenv("GIT_USERNAME", "")
++	t.Setenv("GIT_PASSWORD", "")
++	t.Setenv("GIT_PASSWORD_FILE", "")
++	t.Setenv("GITHUB_TOKEN", "")
++	t.Setenv("GITHUB_TOKEN_FILE", "")
++	t.Setenv("GH_TOKEN", "")
++
++	t.Run("github token", func(t *testing.T) {
++		t.Setenv("GITHUB_TOKEN", "ghp_test")
++		auth, err := authenticate(t.Context(), repoInfo{kind: repoHTTPS, host: "github.com"}, false)
++		if err != nil {
++			t.Fatalf("authenticate: %v", err)
++		}
++		basic, ok := auth.(*githttp.BasicAuth)
++		if !ok || basic.Username != "x-access-token" || basic.Password != "ghp_test" {
++			t.Fatalf("auth = %#v, want x-access-token/ghp_test", auth)
++		}
++	})
++
++	t.Run("non github requires username", func(t *testing.T) {
++		t.Setenv("GIT_PASSWORD", "secret")
++		if _, err := authenticate(t.Context(), repoInfo{kind: repoHTTPS, host: "example.com"}, false); err == nil {
++			t.Fatal("expected error without GIT_USERNAME for non-github host")
++		}
++		t.Setenv("GIT_USERNAME", "alice")
++		auth, err := authenticate(t.Context(), repoInfo{kind: repoHTTPS, host: "example.com"}, false)
++		if err != nil {
++			t.Fatalf("authenticate: %v", err)
++		}
++		basic, ok := auth.(*githttp.BasicAuth)
++		if !ok || basic.Username != "alice" || basic.Password != "secret" {
++			t.Fatalf("auth = %#v, want alice/secret", auth)
++		}
++	})
++
++	t.Run("local has no auth", func(t *testing.T) {
++		auth, err := authenticate(t.Context(), repoInfo{kind: repoLocal}, false)
++		if err != nil || auth != nil {
++			t.Fatalf("authenticate local = %v, %v; want nil, nil", auth, err)
++		}
++	})
++}
++
++func TestAuthenticateSSHFallsBackFromEmptyAgent(t *testing.T) {
++	dir, err := os.MkdirTemp("", "tfgit-agent-")
++	if err != nil {
++		t.Fatalf("creating temp dir: %v", err)
++	}
++	defer os.RemoveAll(dir)
++	sock := filepath.Join(dir, "agent.sock")
++	listener, err := net.Listen("unix", sock)
++	if err != nil {
++		t.Fatalf("listening on agent socket: %v", err)
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		conn, err := listener.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		_ = agent.ServeAgent(agent.NewKeyring(), conn)
++	}()
++	defer func() {
++		listener.Close()
++		<-done
++	}()
++
++	_, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatalf("generating key: %v", err)
++	}
++	block, err := ssh.MarshalPrivateKey(priv, "")
++	if err != nil {
++		t.Fatalf("marshaling key: %v", err)
++	}
++	keyPath := filepath.Join(dir, "id_ed25519")
++	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0600); err != nil {
++		t.Fatalf("writing key: %v", err)
++	}
++	t.Setenv("SSH_AUTH_SOCK", sock)
++	t.Setenv("SSH_PRIVATE_KEY", keyPath)
++
++	auth, err := authenticateSSH(repoInfo{kind: repoSSH, user: "git"}, false)
++	if err != nil {
++		t.Fatalf("authenticateSSH: %v", err)
++	}
++	keys, ok := auth.(*gitssh.PublicKeys)
++	if !ok || keys.Signer == nil {
++		t.Fatalf("auth = %T, want *gitssh.PublicKeys with a signer", auth)
++	}
++}
+diff --git a/internal/backend/remote-state/git/client.go b/internal/backend/remote-state/git/client.go
+new file mode 100644
+index 000000000..720ef1077
+--- /dev/null
++++ b/internal/backend/remote-state/git/client.go
+@@ -0,0 +1,320 @@
++package git
++
++import (
++	"bytes"
++	"context"
++	"crypto/md5"
++	"encoding/json"
++	"errors"
++	"fmt"
++
++	"github.com/go-git/go-git/v5/plumbing"
++	"github.com/go-git/go-git/v5/plumbing/object"
++
++	"github.com/opentofu/opentofu/internal/states/remote"
++	"github.com/opentofu/opentofu/internal/states/statemgr"
++)
++
++// RemoteClient reads and writes one workspace's state through the Backend's
++// shared *store. It has no mutex and is not safe for concurrent use; the
++// OpenTofu CLI calls it sequentially per workspace.
++type RemoteClient struct {
++	store        *store
++	workspace    string
++	state        string
++	ref          string
++	maxStateSize int64
++	lockID       string
++	expectRead   bool
++	expectMD5    []byte
++}
++
++var _ remote.Client = (*RemoteClient)(nil)
++var _ remote.ClientLocker = (*RemoteClient)(nil)
++
++func (c *RemoteClient) statePath() string {
++	return joinStatePath(c.state, c.workspace+".tfstate")
++}
++
++func (c *RemoteClient) lockPath() string {
++	return c.statePath() + ".lock"
++}
++
++func lockBranchName(state, workspace string) string {
++	return "locks/" + joinStatePath(state, workspace+".tfstate")
++}
++
++func (c *RemoteClient) lockBranch() string {
++	return lockBranchName(c.state, c.workspace)
++}
++
++func (c *RemoteClient) fetchLock(ctx context.Context, branch, p string) (plumbing.Hash, bool, *statemgr.LockInfo, error) {
++	tip, ok, err := c.store.fetchRef(ctx, branch)
++	if err != nil || !ok {
++		return plumbing.ZeroHash, false, nil, err
++	}
++	data, found, err := c.store.readFile(tip, p)
++	if err != nil || !found {
++		return tip, true, nil, err
++	}
++	var info statemgr.LockInfo
++	if err := json.Unmarshal(data, &info); err != nil {
++		return tip, true, nil, fmt.Errorf("parsing lock info: %w", err)
++	}
++	return tip, true, &info, nil
++}
++
++func (c *RemoteClient) Get(ctx context.Context) (*remote.Payload, error) {
++	tip, ok, err := c.store.fetchRef(ctx, c.ref)
++	if err != nil {
++		return nil, err
++	}
++	if !ok {
++		c.expectRead = true
++		c.expectMD5 = nil
++		return nil, nil
++	}
++	data, found, err := c.store.readFile(tip, c.statePath())
++	if err != nil {
++		return nil, err
++	}
++	if !found {
++		c.expectRead = true
++		c.expectMD5 = nil
++		return nil, nil
++	}
++	sum := md5.Sum(data)
++	c.expectRead = true
++	c.expectMD5 = sum[:]
++	return &remote.Payload{MD5: sum[:], Data: data}, nil
++}
++
++func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
++	if c.maxStateSize > 0 && int64(len(data)) > c.maxStateSize {
++		return fmt.Errorf("state is %d bytes, exceeding max_state_size of %d bytes", len(data), c.maxStateSize)
++	}
++	if c.lockID != "" {
++		_, ok, info, err := c.fetchLock(ctx, c.lockBranch(), c.lockPath())
++		if err != nil {
++			return fmt.Errorf("refusing to write state: this process no longer holds the state lock: %w", err)
++		}
++		if !ok || info == nil || info.ID != c.lockID {
++			return fmt.Errorf("refusing to write state: this process no longer holds the state lock")
++		}
++	}
++
++	tip, ok, err := c.store.fetchRef(ctx, c.ref)
++	if err != nil {
++		return err
++	}
++	var current []byte
++	if ok {
++		b, found, err := c.store.readFile(tip, c.statePath())
++		if err != nil {
++			return err
++		}
++		if found {
++			current = b
++		}
++	}
++	if c.expectRead {
++		var currentMD5 []byte
++		if current != nil {
++			sum := md5.Sum(current)
++			currentMD5 = sum[:]
++		}
++		if !bytes.Equal(currentMD5, c.expectMD5) {
++			return fmt.Errorf("state has changed since it was read in this process; refusing to overwrite it")
++		}
++	} else if current != nil {
++		return fmt.Errorf("refusing to overwrite state that was not read in this process")
++	}
++
++	var baseTree plumbing.Hash
++	var baseExists bool
++	var parents []plumbing.Hash
++	if ok {
++		commit, err := object.GetCommit(c.store.storage, tip)
++		if err != nil {
++			return err
++		}
++		baseTree = commit.TreeHash
++		baseExists = true
++		parents = []plumbing.Hash{tip}
++	}
++	tree, err := c.store.updatePath(baseTree, baseExists, c.statePath(), data, false)
++	if err != nil {
++		return err
++	}
++	h, err := c.store.commitTree(tree, parents, fmt.Sprintf("Update state for workspace %q", c.workspace))
++	if err != nil {
++		return err
++	}
++	if err := c.store.pushRef(ctx, c.ref, h); err != nil {
++		newTip, newOK, ferr := c.store.fetchRef(ctx, c.ref)
++		if ferr == nil && newOK {
++			got, found, rerr := c.store.readFile(newTip, c.statePath())
++			if rerr == nil && found && bytes.Equal(got, data) {
++				sum := md5.Sum(data)
++				c.expectRead = true
++				c.expectMD5 = sum[:]
++				return nil
++			}
++		}
++		return err
++	}
++	sum := md5.Sum(data)
++	c.expectRead = true
++	c.expectMD5 = sum[:]
++	return nil
++}
++
++func (c *RemoteClient) Delete(ctx context.Context) error {
++	return c.deleteState(ctx, fmt.Sprintf("Delete state for workspace %q", c.workspace))
++}
++
++func (c *RemoteClient) deleteState(ctx context.Context, message string) error {
++	tip, ok, err := c.store.fetchRef(ctx, c.ref)
++	if err != nil {
++		return err
++	}
++	if !ok {
++		return nil
++	}
++	_, found, err := c.store.readFile(tip, c.statePath())
++	if err != nil {
++		return err
++	}
++	if !found {
++		return nil
++	}
++	_, _, info, err := c.fetchLock(ctx, c.lockBranch(), c.lockPath())
++	if err != nil {
++		return err
++	}
++	if info != nil && info.ID != c.lockID {
++		return fmt.Errorf("refusing to delete state: state is locked by another process")
++	}
++	commit, err := object.GetCommit(c.store.storage, tip)
++	if err != nil {
++		return err
++	}
++	tree, err := c.store.updatePath(commit.TreeHash, true, c.statePath(), nil, true)
++	if err != nil {
++		return err
++	}
++	h, err := c.store.commitTree(tree, []plumbing.Hash{tip}, message)
++	if err != nil {
++		return err
++	}
++	if err := c.store.pushRef(ctx, c.ref, h); err != nil {
++		newTip, newOK, ferr := c.store.fetchRef(ctx, c.ref)
++		if ferr == nil && newOK {
++			_, stillFound, rerr := c.store.readFile(newTip, c.statePath())
++			if rerr == nil && !stillFound {
++				c.expectRead = true
++				c.expectMD5 = nil
++				return nil
++			}
++		}
++		return err
++	}
++	c.expectRead = true
++	c.expectMD5 = nil
++	return nil
++}
++
++func (c *RemoteClient) Lock(ctx context.Context, info *statemgr.LockInfo) (string, error) {
++	if info == nil {
++		info = statemgr.NewLockInfo()
++	}
++	id := info.ID
++	branch := c.lockBranch()
++	p := c.lockPath()
++	tip, ok, other, err := c.fetchLock(ctx, branch, p)
++	if err != nil {
++		return "", err
++	}
++	if other != nil {
++		if other.ID == id {
++			c.lockID = id
++			return id, nil
++		}
++		return "", &statemgr.LockError{Info: other, Err: errors.New("state is already locked")}
++	}
++
++	var baseTree plumbing.Hash
++	var baseExists bool
++	var parents []plumbing.Hash
++	if ok {
++		commit, err := object.GetCommit(c.store.storage, tip)
++		if err != nil {
++			return "", err
++		}
++		baseTree = commit.TreeHash
++		baseExists = true
++		parents = []plumbing.Hash{tip}
++	}
++	tree, err := c.store.updatePath(baseTree, baseExists, p, info.Marshal(), false)
++	if err != nil {
++		return "", err
++	}
++	h, err := c.store.commitTree(tree, parents, fmt.Sprintf("Lock state for workspace %q", c.workspace))
++	if err != nil {
++		return "", err
++	}
++	if err := c.store.pushRef(ctx, branch, h); err != nil {
++		_, nowOK, now, ferr := c.fetchLock(ctx, branch, p)
++		if ferr == nil && nowOK && now != nil {
++			if now.ID == id {
++				c.lockID = id
++				return id, nil
++			}
++			return "", &statemgr.LockError{Info: now, Err: errors.New("state is already locked")}
++		}
++		return "", err
++	}
++	c.lockID = id
++	return id, nil
++}
++
++func (c *RemoteClient) Unlock(ctx context.Context, id string) error {
++	branch := c.lockBranch()
++	p := c.lockPath()
++	tip, ok, info, err := c.fetchLock(ctx, branch, p)
++	if err != nil {
++		return err
++	}
++	if !ok || info == nil {
++		return fmt.Errorf("state is not locked")
++	}
++	if info.ID != id {
++		return fmt.Errorf("lock ID mismatch: state is locked with a different ID")
++	}
++	commit, err := object.GetCommit(c.store.storage, tip)
++	if err != nil {
++		return err
++	}
++	tree, err := c.store.updatePath(commit.TreeHash, true, p, nil, true)
++	if err != nil {
++		return err
++	}
++	h, err := c.store.commitTree(tree, []plumbing.Hash{tip}, fmt.Sprintf("Unlock state for workspace %q", c.workspace))
++	if err != nil {
++		return err
++	}
++	if err := c.store.pushRef(ctx, branch, h); err != nil {
++		_, _, now, ferr := c.fetchLock(ctx, branch, p)
++		if ferr == nil && now == nil {
++			if id == c.lockID {
++				c.lockID = ""
++			}
++			return nil
++		}
++		return err
++	}
++	if id == c.lockID {
++		c.lockID = ""
++	}
++	return nil
++}
+diff --git a/internal/backend/remote-state/git/git_test.go b/internal/backend/remote-state/git/git_test.go
+new file mode 100644
+index 000000000..0dc28bce1
+--- /dev/null
++++ b/internal/backend/remote-state/git/git_test.go
+@@ -0,0 +1,315 @@
++package git
++
++import (
++	"bytes"
++	"errors"
++	"slices"
++	"strings"
++	"testing"
++
++	gogit "github.com/go-git/go-git/v5"
++	"github.com/go-git/go-git/v5/plumbing"
++
++	"github.com/opentofu/opentofu/internal/backend"
++	"github.com/opentofu/opentofu/internal/encryption"
++	"github.com/opentofu/opentofu/internal/states/statemgr"
++)
++
++func newBareRepo(t *testing.T) string {
++	t.Helper()
++	dir := t.TempDir()
++	if _, err := gogit.PlainInit(dir, true); err != nil {
++		t.Fatalf("initializing bare repo: %v", err)
++	}
++	return "file://" + dir
++}
++
++func testBackend(t *testing.T, repository string, extra map[string]any) *Backend {
++	t.Helper()
++	cfg := map[string]any{"repository": repository}
++	for k, v := range extra {
++		cfg[k] = v
++	}
++	return backend.TestBackendConfig(t, New(encryption.StateEncryptionDisabled()), backend.TestWrapConfig(cfg)).(*Backend)
++}
++
++func TestLifecycleOnEmptyRepo(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++
++	b1 := testBackend(t, url, nil)
++	c1 := b1.newClient("default")
++	info := statemgr.NewLockInfo()
++	if _, err := c1.Lock(ctx, info); err != nil {
++		t.Fatalf("Lock: %v", err)
++	}
++	payload, err := c1.Get(ctx)
++	if err != nil {
++		t.Fatalf("Get: %v", err)
++	}
++	if payload != nil {
++		t.Fatalf("Get on empty repo returned payload: %q", payload.Data)
++	}
++	data := []byte(`{"version":4,"serial":1}`)
++	if err := c1.Put(ctx, data); err != nil {
++		t.Fatalf("Put: %v", err)
++	}
++	if err := c1.Unlock(ctx, info.ID); err != nil {
++		t.Fatalf("Unlock: %v", err)
++	}
++
++	b2 := testBackend(t, url, nil)
++	c2 := b2.newClient("default")
++	payload, err = c2.Get(ctx)
++	if err != nil {
++		t.Fatalf("Get from second instance: %v", err)
++	}
++	if payload == nil || !bytes.Equal(payload.Data, data) {
++		t.Fatalf("second instance got %v, want %q", payload, data)
++	}
++}
++
++func TestSequentialLockContentionAndForceUnlock(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++	b1 := testBackend(t, url, nil)
++	b2 := testBackend(t, url, nil)
++	c1 := b1.newClient("default")
++	c2 := b2.newClient("default")
++
++	infoA := statemgr.NewLockInfo()
++	idA, err := c1.Lock(ctx, infoA)
++	if err != nil {
++		t.Fatalf("A Lock: %v", err)
++	}
++	if _, err := c2.Lock(ctx, statemgr.NewLockInfo()); err == nil {
++		t.Fatal("B Lock succeeded while A held the lock")
++	} else {
++		var lockErr *statemgr.LockError
++		if !errors.As(err, &lockErr) || lockErr.Info == nil || lockErr.Info.ID != idA {
++			t.Fatalf("B Lock error = %v, want LockError with ID %q", err, idA)
++		}
++	}
++	if err := c2.Unlock(ctx, idA); err != nil {
++		t.Fatalf("B force-unlock: %v", err)
++	}
++	if _, err := c2.Lock(ctx, statemgr.NewLockInfo()); err != nil {
++		t.Fatalf("B Lock after force-unlock: %v", err)
++	}
++}
++
++func TestCASOnStateBlob(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++	b := testBackend(t, url, nil)
++	cInit := b.newClient("default")
++	if _, err := cInit.Get(ctx); err != nil {
++		t.Fatalf("initial Get: %v", err)
++	}
++	v1 := []byte("v1")
++	if err := cInit.Put(ctx, v1); err != nil {
++		t.Fatalf("initial Put: %v", err)
++	}
++
++	c1 := testBackend(t, url, nil).newClient("default")
++	c2 := testBackend(t, url, nil).newClient("default")
++	if p, err := c1.Get(ctx); err != nil || p == nil || !bytes.Equal(p.Data, v1) {
++		t.Fatalf("A Get = %v, %v; want v1", p, err)
++	}
++	if p, err := c2.Get(ctx); err != nil || p == nil || !bytes.Equal(p.Data, v1) {
++		t.Fatalf("B Get = %v, %v; want v1", p, err)
++	}
++	v2 := []byte("v2")
++	if err := c1.Put(ctx, v2); err != nil {
++		t.Fatalf("A Put v2: %v", err)
++	}
++	if err := c2.Put(ctx, []byte("v3")); err == nil {
++		t.Fatal("B Put v3 succeeded despite stale read")
++	}
++	if p, err := c2.Get(ctx); err != nil || p == nil || !bytes.Equal(p.Data, v2) {
++		t.Fatalf("B re-Get = %v, %v; want v2", p, err)
++	}
++	if err := c2.Put(ctx, []byte("v3")); err != nil {
++		t.Fatalf("B Put after re-Get: %v", err)
++	}
++}
++
++func TestPutWithoutGet(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++	b := testBackend(t, url, nil)
++	c := b.newClient("default")
++	if _, err := c.Get(ctx); err != nil {
++		t.Fatalf("Get: %v", err)
++	}
++	if err := c.Put(ctx, []byte("state")); err != nil {
++		t.Fatalf("Put: %v", err)
++	}
++	other := b.newClient("default")
++	if err := other.Put(ctx, []byte("overwrite")); err == nil {
++		t.Fatal("Put without Get on existing state succeeded")
++	}
++
++	empty := testBackend(t, newBareRepo(t), nil).newClient("default")
++	if err := empty.Put(ctx, []byte("fresh")); err != nil {
++		t.Fatalf("Put without Get on empty repo: %v", err)
++	}
++}
++
++func TestUnlockErrors(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++	c := testBackend(t, url, nil).newClient("default")
++	if err := c.Unlock(ctx, "anything"); err == nil {
++		t.Fatal("Unlock without lock succeeded")
++	}
++	info := statemgr.NewLockInfo()
++	if _, err := c.Lock(ctx, info); err != nil {
++		t.Fatalf("Lock: %v", err)
++	}
++	if err := c.Unlock(ctx, "wrong-id"); err == nil || !strings.Contains(err.Error(), "lock ID mismatch") {
++		t.Fatalf("Unlock with wrong ID = %v, want lock ID mismatch", err)
++	}
++}
++
++func TestWorkspaces(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++	b := testBackend(t, url, nil)
++
++	cDefault := b.newClient("default")
++	if _, err := cDefault.Get(ctx); err != nil {
++		t.Fatalf("Get default: %v", err)
++	}
++	if err := cDefault.Put(ctx, []byte("default-state")); err != nil {
++		t.Fatalf("Put default: %v", err)
++	}
++	cDev := b.newClient("dev")
++	if _, err := cDev.Get(ctx); err != nil {
++		t.Fatalf("Get dev: %v", err)
++	}
++	if err := cDev.Put(ctx, []byte("dev-state")); err != nil {
++		t.Fatalf("Put dev: %v", err)
++	}
++
++	got, err := b.Workspaces(ctx)
++	if err != nil {
++		t.Fatalf("Workspaces: %v", err)
++	}
++	if want := []string{"default", "dev"}; !slices.Equal(got, want) {
++		t.Fatalf("Workspaces = %v, want %v", got, want)
++	}
++	for _, tc := range []struct {
++		name string
++		want bool
++	}{{"dev", true}, {"nope", false}, {"default", true}} {
++		exists, err := b.WorkspaceExists(ctx, tc.name)
++		if err != nil {
++			t.Fatalf("WorkspaceExists(%q): %v", tc.name, err)
++		}
++		if exists != tc.want {
++			t.Fatalf("WorkspaceExists(%q) = %v, want %v", tc.name, exists, tc.want)
++		}
++	}
++	b2 := testBackend(t, url, nil)
++	info := statemgr.NewLockInfo()
++	if _, err := cDev.Lock(ctx, info); err != nil {
++		t.Fatalf("Lock dev: %v", err)
++	}
++	if err := b2.DeleteWorkspace(ctx, "dev", false); err == nil {
++		t.Fatal("DeleteWorkspace(dev) succeeded while locked")
++	}
++	if err := cDev.Unlock(ctx, info.ID); err != nil {
++		t.Fatalf("Unlock dev: %v", err)
++	}
++	if err := b2.DeleteWorkspace(ctx, "dev", false); err != nil {
++		t.Fatalf("DeleteWorkspace(dev): %v", err)
++	}
++	got, err = b.Workspaces(ctx)
++	if err != nil {
++		t.Fatalf("Workspaces after delete: %v", err)
++	}
++	if want := []string{"default"}; !slices.Equal(got, want) {
++		t.Fatalf("Workspaces after delete = %v, want %v", got, want)
++	}
++	if exists, err := b.WorkspaceExists(ctx, "dev"); err != nil || exists {
++		t.Fatalf("WorkspaceExists(dev) after delete = %v, %v; want false, nil", exists, err)
++	}
++	if err := b.DeleteWorkspace(ctx, "default", false); err == nil {
++		t.Fatal("DeleteWorkspace(default) succeeded")
++	}
++}
++
++func TestStateMgrRejectsInvalidWorkspace(t *testing.T) {
++	ctx := t.Context()
++	b := testBackend(t, newBareRepo(t), nil)
++	for _, workspace := range []string{".foo", "a..b", "bad name"} {
++		if _, err := b.StateMgr(ctx, workspace); err == nil {
++			t.Errorf("StateMgr(%q) succeeded, want error", workspace)
++		}
++	}
++	if _, err := b.StateMgr(ctx, "dev"); err != nil {
++		t.Fatalf("StateMgr(dev): %v", err)
++	}
++}
++
++func TestMaxStateSize(t *testing.T) {
++	ctx := t.Context()
++	b := testBackend(t, newBareRepo(t), map[string]any{"max_state_size": 5})
++	c := b.newClient("default")
++	if _, err := c.Get(ctx); err != nil {
++		t.Fatalf("Get: %v", err)
++	}
++	if err := c.Put(ctx, []byte("123456")); err == nil {
++		t.Fatal("Put exceeding max_state_size succeeded")
++	}
++	if err := c.Put(ctx, []byte("12345")); err != nil {
++		t.Fatalf("Put at max_state_size: %v", err)
++	}
++}
++
++func TestLockBranchNames(t *testing.T) {
++	for _, tc := range []struct {
++		state     string
++		workspace string
++		want      string
++	}{
++		{"tfstate", "default", "locks/tfstate/default.tfstate"},
++		{"a/b", "dev", "locks/a/b/dev.tfstate"},
++		{"", "prod", "locks/prod.tfstate"},
++	} {
++		c := &RemoteClient{state: tc.state, workspace: tc.workspace}
++		got := c.lockBranch()
++		if got != tc.want {
++			t.Errorf("lockBranch(state=%q, workspace=%q) = %q, want %q", tc.state, tc.workspace, got, tc.want)
++		}
++		if err := plumbing.NewBranchReferenceName(got).Validate(); err != nil {
++			t.Errorf("lock branch %q is invalid: %v", got, err)
++		}
++	}
++}
++
++func TestLockBeforeState(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++	b := testBackend(t, url, nil)
++	c := b.newClient("default")
++	info := statemgr.NewLockInfo()
++	if _, err := c.Lock(ctx, info); err != nil {
++		t.Fatalf("Lock: %v", err)
++	}
++	payload, err := c.Get(ctx)
++	if err != nil {
++		t.Fatalf("Get after Lock: %v", err)
++	}
++	if payload != nil {
++		t.Fatalf("Get after Lock returned payload: %q", payload.Data)
++	}
++	got, err := b.Workspaces(ctx)
++	if err != nil {
++		t.Fatalf("Workspaces: %v", err)
++	}
++	if want := []string{"default"}; !slices.Equal(got, want) {
++		t.Fatalf("Workspaces = %v, want %v", got, want)
++	}
++}
+diff --git a/internal/backend/remote-state/git/store.go b/internal/backend/remote-state/git/store.go
+new file mode 100644
+index 000000000..19a74ebd1
+--- /dev/null
++++ b/internal/backend/remote-state/git/store.go
+@@ -0,0 +1,307 @@
++// Lock layout adapted from plumber-cd/terraform-backend-git (Apache-2.0).
++package git
++
++import (
++	"context"
++	"errors"
++	"io"
++	"os"
++	"os/user"
++	"sort"
++	"strings"
++	"time"
++
++	gogit "github.com/go-git/go-git/v5"
++	"github.com/go-git/go-git/v5/config"
++	"github.com/go-git/go-git/v5/plumbing"
++	"github.com/go-git/go-git/v5/plumbing/filemode"
++	"github.com/go-git/go-git/v5/plumbing/object"
++	"github.com/go-git/go-git/v5/plumbing/transport"
++	"github.com/go-git/go-git/v5/storage/memory"
++)
++
++type store struct {
++	repoURL string
++	storage *memory.Storage
++	remote  *gogit.Remote
++	auth    func(context.Context) (transport.AuthMethod, error)
++}
++
++func newStore(repoURL string, auth func(context.Context) (transport.AuthMethod, error)) *store {
++	storage := memory.NewStorage()
++	remote := gogit.NewRemote(storage, &config.RemoteConfig{Name: "origin", URLs: []string{repoURL}})
++	return &store{repoURL: repoURL, storage: storage, remote: remote, auth: auth}
++}
++
++func (s *store) fetchRef(ctx context.Context, branch string) (plumbing.Hash, bool, error) {
++	auth, err := s.auth(ctx)
++	if err != nil {
++		return plumbing.ZeroHash, false, err
++	}
++	local := plumbing.NewRemoteReferenceName("origin", branch)
++	spec := config.RefSpec("+refs/heads/" + branch + ":" + local.String())
++	err = s.remote.FetchContext(ctx, &gogit.FetchOptions{
++		RemoteName: "origin",
++		RefSpecs:   []config.RefSpec{spec},
++		Depth:      1,
++		Auth:       auth,
++	})
++	if err != nil && !errors.Is(err, gogit.NoErrAlreadyUpToDate) {
++		if errors.Is(err, transport.ErrEmptyRemoteRepository) {
++			return plumbing.ZeroHash, false, nil
++		}
++		var noMatch gogit.NoMatchingRefSpecError
++		if errors.As(err, &noMatch) {
++			return plumbing.ZeroHash, false, nil
++		}
++		return plumbing.ZeroHash, false, err
++	}
++	ref, err := s.storage.Reference(local)
++	if err != nil {
++		if errors.Is(err, plumbing.ErrReferenceNotFound) {
++			return plumbing.ZeroHash, false, nil
++		}
++		return plumbing.ZeroHash, false, err
++	}
++	return ref.Hash(), true, nil
++}
++
++func (s *store) readFile(commitHash plumbing.Hash, p string) ([]byte, bool, error) {
++	commit, err := object.GetCommit(s.storage, commitHash)
++	if err != nil {
++		return nil, false, err
++	}
++	tree, err := object.GetTree(s.storage, commit.TreeHash)
++	if err != nil {
++		return nil, false, err
++	}
++	parts := strings.Split(p, "/")
++	for i, part := range parts {
++		idx := -1
++		for j := range tree.Entries {
++			if tree.Entries[j].Name == part {
++				idx = j
++				break
++			}
++		}
++		if idx < 0 {
++			return nil, false, nil
++		}
++		entry := tree.Entries[idx]
++		if i == len(parts)-1 {
++			if entry.Mode == filemode.Dir {
++				return nil, false, nil
++			}
++			blob, err := object.GetBlob(s.storage, entry.Hash)
++			if err != nil {
++				return nil, false, err
++			}
++			r, err := blob.Reader()
++			if err != nil {
++				return nil, false, err
++			}
++			data, err := io.ReadAll(r)
++			r.Close()
++			if err != nil {
++				return nil, false, err
++			}
++			return data, true, nil
++		}
++		if entry.Mode != filemode.Dir {
++			return nil, false, nil
++		}
++		tree, err = object.GetTree(s.storage, entry.Hash)
++		if err != nil {
++			return nil, false, err
++		}
++	}
++	return nil, false, nil
++}
++
++func (s *store) listDirFiles(commitHash plumbing.Hash, dir string) ([]string, error) {
++	commit, err := object.GetCommit(s.storage, commitHash)
++	if err != nil {
++		return nil, err
++	}
++	tree, err := object.GetTree(s.storage, commit.TreeHash)
++	if err != nil {
++		return nil, err
++	}
++	if dir != "" {
++		for _, part := range strings.Split(dir, "/") {
++			idx := -1
++			for j := range tree.Entries {
++				if tree.Entries[j].Name == part {
++					idx = j
++					break
++				}
++			}
++			if idx < 0 || tree.Entries[idx].Mode != filemode.Dir {
++				return nil, nil
++			}
++			tree, err = object.GetTree(s.storage, tree.Entries[idx].Hash)
++			if err != nil {
++				return nil, err
++			}
++		}
++	}
++	var names []string
++	for _, entry := range tree.Entries {
++		if entry.Mode != filemode.Dir && strings.HasSuffix(entry.Name, ".tfstate") {
++			names = append(names, strings.TrimSuffix(entry.Name, ".tfstate"))
++		}
++	}
++	return names, nil
++}
++
++func (s *store) writeBlob(data []byte) (plumbing.Hash, error) {
++	obj := s.storage.NewEncodedObject()
++	obj.SetType(plumbing.BlobObject)
++	w, err := obj.Writer()
++	if err != nil {
++		return plumbing.ZeroHash, err
++	}
++	if _, err := w.Write(data); err != nil {
++		w.Close()
++		return plumbing.ZeroHash, err
++	}
++	if err := w.Close(); err != nil {
++		return plumbing.ZeroHash, err
++	}
++	return s.storage.SetEncodedObject(obj)
++}
++
++func (s *store) writeTree(entries []object.TreeEntry) (plumbing.Hash, error) {
++	sort.Sort(object.TreeEntrySorter(entries))
++	tree := &object.Tree{Entries: entries}
++	obj := s.storage.NewEncodedObject()
++	if err := tree.Encode(obj); err != nil {
++		return plumbing.ZeroHash, err
++	}
++	return s.storage.SetEncodedObject(obj)
++}
++
++func (s *store) updatePath(base plumbing.Hash, baseExists bool, p string, data []byte, remove bool) (plumbing.Hash, error) {
++	return s.updateTree(base, baseExists, strings.Split(p, "/"), data, remove)
++}
++
++func (s *store) updateTree(base plumbing.Hash, baseExists bool, parts []string, data []byte, remove bool) (plumbing.Hash, error) {
++	var entries []object.TreeEntry
++	if baseExists {
++		tree, err := object.GetTree(s.storage, base)
++		if err != nil {
++			return plumbing.ZeroHash, err
++		}
++		entries = append(entries, tree.Entries...)
++	}
++	idx := -1
++	for i := range entries {
++		if entries[i].Name == parts[0] {
++			idx = i
++			break
++		}
++	}
++	if len(parts) == 1 {
++		if remove {
++			if idx < 0 || entries[idx].Mode == filemode.Dir {
++				if baseExists {
++					return base, nil
++				}
++				return s.writeTree(nil)
++			}
++			entries = append(entries[:idx], entries[idx+1:]...)
++			return s.writeTree(entries)
++		}
++		blob, err := s.writeBlob(data)
++		if err != nil {
++			return plumbing.ZeroHash, err
++		}
++		entry := object.TreeEntry{Name: parts[0], Mode: filemode.Regular, Hash: blob}
++		if idx >= 0 {
++			entries[idx] = entry
++		} else {
++			entries = append(entries, entry)
++		}
++		return s.writeTree(entries)
++	}
++	var child plumbing.Hash
++	childExists := false
++	if idx >= 0 && entries[idx].Mode == filemode.Dir {
++		child = entries[idx].Hash
++		childExists = true
++	}
++	if remove && !childExists {
++		if baseExists {
++			return base, nil
++		}
++		return s.writeTree(nil)
++	}
++	newChild, err := s.updateTree(child, childExists, parts[1:], data, remove)
++	if err != nil {
++		return plumbing.ZeroHash, err
++	}
++	entry := object.TreeEntry{Name: parts[0], Mode: filemode.Dir, Hash: newChild}
++	if idx >= 0 {
++		entries[idx] = entry
++	} else {
++		entries = append(entries, entry)
++	}
++	return s.writeTree(entries)
++}
++
++func (s *store) commitTree(tree plumbing.Hash, parents []plumbing.Hash, message string) (plumbing.Hash, error) {
++	name, email := commitIdentity()
++	sig := object.Signature{Name: name, Email: email, When: time.Now().UTC()}
++	commit := &object.Commit{
++		Author:       sig,
++		Committer:    sig,
++		Message:      message,
++		TreeHash:     tree,
++		ParentHashes: parents,
++	}
++	obj := s.storage.NewEncodedObject()
++	if err := commit.Encode(obj); err != nil {
++		return plumbing.ZeroHash, err
++	}
++	return s.storage.SetEncodedObject(obj)
++}
++
++func commitIdentity() (string, string) {
++	name := strings.TrimSpace(os.Getenv("GIT_AUTHOR_NAME"))
++	email := strings.TrimSpace(os.Getenv("GIT_AUTHOR_EMAIL"))
++	if name == "" || email == "" {
++		if u, err := user.Current(); err == nil && u.Username != "" {
++			if name == "" {
++				name = u.Username
++			}
++			if email == "" {
++				email = u.Username + "@localhost"
++			}
++		}
++	}
++	if name == "" {
++		name = "gh-tofu"
++	}
++	if email == "" {
++		email = "gh-tofu@localhost"
++	}
++	return name, email
++}
++
++func (s *store) pushRef(ctx context.Context, branch string, hash plumbing.Hash) error {
++	auth, err := s.auth(ctx)
++	if err != nil {
++		return err
++	}
++	dst := plumbing.NewBranchReferenceName(branch)
++	spec := config.RefSpec(hash.String() + ":" + dst.String())
++	err = s.remote.PushContext(ctx, &gogit.PushOptions{
++		RemoteName: "origin",
++		RefSpecs:   []config.RefSpec{spec},
++		Auth:       auth,
++	})
++	if err != nil && errors.Is(err, gogit.NoErrAlreadyUpToDate) {
++		return nil
++	}
++	return err
++}

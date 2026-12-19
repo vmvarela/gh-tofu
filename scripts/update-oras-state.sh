@@ -19,7 +19,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 SRC="$WORK/opentofu"
 DEPS_PATCH="$WORK/deps.patch"
-NEW_PATCH="$WORK/backend.patch"
+NEW_PATCH="$WORK/oras-backend.patch"
 
 # shellcheck source=scripts/patch-list.sh
 source "$ROOT/scripts/patch-list.sh"
@@ -48,7 +48,7 @@ fi
 git -C "$SRC" diff --check -- go.mod go.sum
 git -C "$SRC" diff --no-ext-diff --binary -- go.mod go.sum > "$DEPS_PATCH"
 
-python3 - "$ROOT/patches/backend.patch" "$DEPS_PATCH" "$NEW_PATCH" <<'PY'
+python3 - "$ROOT/patches/oras-backend.patch" "$DEPS_PATCH" "$NEW_PATCH" <<'PY'
 from pathlib import Path
 import sys
 
@@ -83,11 +83,11 @@ result += "".join(kept)
 Path(out_path).write_text(result)
 PY
 
-if cmp -s "$NEW_PATCH" "$ROOT/patches/backend.patch"; then
-  echo "oras-state $VERSION is already reflected in patches/backend.patch"
+if cmp -s "$NEW_PATCH" "$ROOT/patches/oras-backend.patch"; then
+  echo "oras-state $VERSION is already reflected in patches/oras-backend.patch"
 else
-  cp "$NEW_PATCH" "$ROOT/patches/backend.patch"
-  echo "Updated patches/backend.patch for oras-state $VERSION"
+  cp "$NEW_PATCH" "$ROOT/patches/oras-backend.patch"
+  echo "Updated patches/oras-backend.patch for oras-state $VERSION"
 fi
 
 echo "Running the normal gh-tofu verification gate"

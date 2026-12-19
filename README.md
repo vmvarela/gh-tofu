@@ -98,7 +98,7 @@ non-interactive use: no terminal, `-input=false`, `TF_INPUT=0`, `-backend=false`
 `-json`, `-backend-config`, or `-force-copy`. CI must configure the backend explicitly.
 
 > An ORAS-configured directory requires gh-tofu. Stock Terraform and OpenTofu builds do
-> not include the `oras` backend and fail on these configurations.
+> not include the `oras` or `git` backends and fail on these configurations.
 
 ## Configure the backend
 
@@ -194,7 +194,7 @@ prune state history automatically, and `max_versions` does not cap it; the
 example leaves history disabled. If you enable history, treat every retained
 version as sensitive too.
 
-## Backend options
+## ORAS backend options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -207,6 +207,79 @@ version as sensitive too.
 | `insecure` | `false` | Plain HTTP and skipped TLS verification. Use only for local test registries. Rejected for `ghcr.io`. With `insecure`, credentials go only to the registry host. |
 | `retry_max`, `retry_wait_min`, `retry_wait_max` | `2`, `1`, `30` | Retries for transient registry errors. These settings do not control lock acquisition: oras-state retries individual steps, and gh-tofu does not retry the whole acquisition. Waits are in seconds. |
 | `rate_limit`, `rate_limit_burst` | `0`, `0` | Registry requests per second. `0` disables rate limiting. |
+
+## Git backend
+
+gh-tofu also ships a native `git` backend that stores state as files in a Git
+repository, one commit per write. It is a port of the storage and locking core of
+[terraform-backend-git](https://github.com/plumber-cd/terraform-backend-git)
+(Apache-2.0), without its HTTP daemon: there is no server to run, and state
+encryption is left to OpenTofu's native `encryption` block. State history is
+the commit history of the state ref: `tofu history list` / `tofu history show`
+work through the same generic `statemgr.History` interface as ORAS.
+
+```hcl
+terraform {
+  backend "git" {
+    repository = "https://github.com/my-org/tf-state.git"
+    ref        = "main"      # optional, default "main"
+    state      = "tfstate"   # optional prefix, default "tfstate"
+  }
+}
+```
+
+`repository` must be a plain string literal in the backend block, as with ORAS:
+no embedded credentials, query, fragment, variables or `-backend-config`.
+Supported endpoints are `https://`, `ssh://`, scp-like `git@host:path` and
+`file://` (or a local path, mainly for tests and air-gapped use). The state
+file for workspace `<name>` is `<state>/<name>.tfstate` on branch `<ref>`; an
+empty repository or missing ref reads as empty state, and the first write
+creates the branch as an orphan root commit.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `repository` | required | Git repository URL. Set only in the HCL backend block. |
+| `ref` | `main` | Branch holding the state files. |
+| `state` | `tfstate` | Path prefix inside the repository; one `<workspace>.tfstate` file per workspace. |
+| `max_state_size` | `0` | Maximum state size in bytes (`TF_BACKEND_GIT_MAX_STATE_SIZE`). `0` uses the 256 MiB default. A larger blob stays in the repository history forever. |
+| `insecure_host_key` | `false` | SSH only: skip `known_hosts` verification. Off is the default. |
+
+Authentication is picked by endpoint scheme on every operation. For HTTPS,
+gh-tofu tries `GIT_USERNAME`/`GIT_PASSWORD` (or their deliberate `*_FILE`
+variants), then — for `github.com` only — `GITHUB_TOKEN`, `GH_TOKEN` and
+`gh auth token`; tokens are never sent to other hosts. For SSH it tries
+`SSH_AUTH_SOCK`, then `SSH_PRIVATE_KEY` (default `~/.ssh/id_rsa`); a key with a
+passphrase needs an agent. `file://` never authenticates. Host keys are
+verified against `known_hosts` by default.
+
+Locks live on branches `locks/<state>/<workspace>.tfstate`: acquiring pushes a
+fast-forward commit adding `<state>/<workspace>.tfstate.lock` (the standard
+JSON lock info), releasing pushes a child commit that removes it, and the
+branch is never deleted. There is no lock TTL: an orphaned lock is cleared
+with `tofu force-unlock <LOCK_ID>`. Writes refuse to proceed if the lock was
+lost, and a write based on a stale read is rejected instead of overwriting
+newer state. Commits are unsigned, so repositories that require signed commits
+on the state ref will reject pushes; do not enable branch protection on the
+state ref or on `locks/*`. See
+[Git writer model and recovery](docs/writer-model-and-recovery-git.md) for the
+full model, including migrating state from the terraform-backend-git daemon.
+
+The first-run `init` assistant offers a choice between the ORAS and git
+backends. For a `github.com` origin it suggests
+`github.com/<owner>/<repo>-tfstate` (preserving the origin's HTTPS/SSH form)
+and, in a submodule, puts the module prefix in the generated `state`
+attribute. The state repository must already exist — unlike GHCR, GitHub does
+not create it on first push; the prompt includes the
+`gh repo create <owner>/<name>-tfstate --private` hint.
+
+A git history version is a commit on the state ref where the workspace's
+state file exists and changed (walked first-parent from the tip). In
+`tofu history` output, `Digest` is the stable commit hash, while `Version`
+is a positional ordinal (1 = oldest) that renumbers if history is rewritten.
+Listing history fetches the full ref history (Depth 0), which is noticeable
+on large state repositories. Deleting a workspace removes its state file but
+does not purge history: old blobs stay reachable in `git log` until the
+repository history is rewritten.
 
 ## State history
 

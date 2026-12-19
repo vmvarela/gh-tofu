@@ -14,7 +14,7 @@ class PatchesList(unittest.TestCase):
         names = [line.strip() for line in
                  (ROOT / 'patches' / 'patches.list').read_text(encoding='utf-8').splitlines()
                  if line.strip() and not line.strip().startswith('#')]
-        self.assertEqual(names[0], 'backend.patch', 'backend.patch must stay first')
+        self.assertEqual(names[0], 'oras-backend.patch', 'oras-backend.patch must stay first')
         for name in names:
             self.assertTrue((ROOT / 'patches' / name).is_file(), name)
 
@@ -30,7 +30,7 @@ class PatchesList(unittest.TestCase):
                              f'{script} must not contain the loader loop')
             self.assertNotIn('patches/$', text,
                              f'{script} must not build patch paths itself')
-            listed = set(PATCH_FILE.findall(text)) - {'backend.patch'}
+            listed = set(PATCH_FILE.findall(text)) - {'oras-backend.patch'}
             self.assertEqual(listed, set(), f'{script} names patches outside patches.list')
 
 
