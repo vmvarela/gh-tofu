@@ -17,10 +17,10 @@ index f602f5353..65647b69d 100644
  func (b *Backend) Workspaces(ctx context.Context) ([]string, error) {
 diff --git a/internal/backend/remote-state/git/history.go b/internal/backend/remote-state/git/history.go
 new file mode 100644
-index 000000000..f7ce53e1a
+index 000000000..d5c1fce11
 --- /dev/null
 +++ b/internal/backend/remote-state/git/history.go
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,169 @@
 +package git
 +
 +import (
@@ -32,6 +32,7 @@ index 000000000..f7ce53e1a
 +	"github.com/go-git/go-git/v5/plumbing"
 +	"github.com/go-git/go-git/v5/plumbing/object"
 +
++	"github.com/opentofu/opentofu/internal/states/statefile"
 +	"github.com/opentofu/opentofu/internal/states/statemgr"
 +)
 +
@@ -59,6 +60,29 @@ index 000000000..f7ce53e1a
 +}
 +
 +var _ statemgr.History = (*historyState)(nil)
++var _ statemgr.Migrator = (*historyState)(nil)
++
++func (s *historyState) StateSnapshotMeta() statemgr.SnapshotMeta {
++	if meta, ok := s.Full.(statemgr.PersistentMeta); ok {
++		return meta.StateSnapshotMeta()
++	}
++	return statemgr.SnapshotMeta{}
++}
++
++func (s *historyState) StateForMigration() *statefile.File {
++	if m, ok := s.Full.(statemgr.Migrator); ok {
++		return m.StateForMigration()
++	}
++	// Full is *remote.State in practice, so Export hits its Migrator.
++	return statemgr.Export(s.Full)
++}
++
++func (s *historyState) WriteStateForMigration(f *statefile.File, force bool) error {
++	if m, ok := s.Full.(statemgr.Migrator); ok {
++		return m.WriteStateForMigration(f, force)
++	}
++	return fmt.Errorf("backend state manager does not support state migration")
++}
 +
 +func (s *historyState) statePath() string {
 +	return joinStatePath(s.backend.state, s.workspace+".tfstate")
@@ -168,10 +192,10 @@ index 000000000..f7ce53e1a
 +}
 diff --git a/internal/backend/remote-state/git/history_test.go b/internal/backend/remote-state/git/history_test.go
 new file mode 100644
-index 000000000..01b0ef64f
+index 000000000..fe1e3910a
 --- /dev/null
 +++ b/internal/backend/remote-state/git/history_test.go
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,261 @@
 +package git
 +
 +import (
@@ -183,6 +207,7 @@ index 000000000..01b0ef64f
 +	"strings"
 +	"testing"
 +
++	"github.com/opentofu/opentofu/internal/states"
 +	"github.com/opentofu/opentofu/internal/states/statemgr"
 +)
 +
@@ -207,6 +232,39 @@ index 000000000..01b0ef64f
 +	}
 +	if err := c.Put(ctx, data); err != nil {
 +		t.Fatalf("Put: %v", err)
++	}
++}
++
++func TestHistoryStatePreservesLineageAndSerial(t *testing.T) {
++	ctx := t.Context()
++	b := testBackend(t, newBareRepo(t), nil)
++	mgr, err := b.StateMgr(ctx, "default")
++	if err != nil {
++		t.Fatalf("StateMgr: %v", err)
++	}
++	if err := mgr.RefreshState(ctx); err != nil {
++		t.Fatalf("RefreshState: %v", err)
++	}
++	if err := mgr.WriteState(states.NewState()); err != nil {
++		t.Fatalf("WriteState: %v", err)
++	}
++	if err := mgr.PersistState(ctx, nil); err != nil {
++		t.Fatalf("PersistState: %v", err)
++	}
++
++	meta := mgr.(statemgr.PersistentMeta).StateSnapshotMeta()
++	if meta.Lineage == "" {
++		t.Fatal("StateSnapshotMeta().Lineage is empty")
++	}
++	if meta.Serial < 1 {
++		t.Fatalf("StateSnapshotMeta().Serial = %d, want >= 1", meta.Serial)
++	}
++	exported := statemgr.Export(mgr)
++	if exported.Lineage != meta.Lineage {
++		t.Fatalf("Export lineage = %q, want %q", exported.Lineage, meta.Lineage)
++	}
++	if exported.Serial < 1 {
++		t.Fatalf("Export serial = %d, want >= 1", exported.Serial)
 +	}
 +}
 +
