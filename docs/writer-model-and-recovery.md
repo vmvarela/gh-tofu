@@ -1,6 +1,6 @@
 # Writer model and recovery — `oras` and `git`
 
-gh-tofu 1.13.x (`oras` on oras-state v0.6.3). **At most one active writer per
+gh-tofu 1.13.x (`oras` on oras-state v0.7.1). **At most one active writer per
 workspace state** (`apply`, `state push/mv/rm`, workspace delete publish state).
 `plan` locks by default (do not use `-lock=false` as a general workaround);
 `state pull`, `history *` never lock. Different workspaces: independent locks,
