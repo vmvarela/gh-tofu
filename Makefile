@@ -17,8 +17,7 @@ update-oras-state:
 	bash ./scripts/update-oras-state.sh "$(VERSION)"
 
 demo:
-	vhs validate docs/demos/install.tape docs/demos/oras.tape docs/demos/git.tape
-	vhs docs/demos/install.tape
+	vhs validate docs/demos/oras.tape docs/demos/git.tape
 	vhs docs/demos/oras.tape
 	vhs docs/demos/git.tape
 

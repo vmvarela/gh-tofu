@@ -27,10 +27,6 @@ gh extension install vmvarela/gh-tofu
 
 The extension uses the release asset for your platform, including Windows.
 
-![Installing the gh tofu extension](docs/assets/install.gif)
-
-[Install demo tape](docs/demos/install.tape)
-
 ### Installer script (Linux and macOS, amd64 and arm64)
 
 ```sh
