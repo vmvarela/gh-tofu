@@ -17,7 +17,6 @@ update-oras-state:
 	bash ./scripts/update-oras-state.sh "$(VERSION)"
 
 demo:
-	@test -x dist/gh-tofu || { echo "error: dist/gh-tofu not found — run 'make build' first" >&2; exit 1; }
 	vhs validate docs/demos/install.tape docs/demos/oras.tape docs/demos/git.tape
 	vhs docs/demos/install.tape
 	vhs docs/demos/oras.tape

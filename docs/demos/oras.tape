@@ -1,6 +1,8 @@
 # Applies a synthetic state to a disposable local Zot registry with the ORAS backend.
-# Prerequisites: podman running with a working local machine; dist/gh-tofu built
-# by `make build`. Never uses real registry credentials or remote state.
+# Prerequisites: podman running with a working local machine. The tape installs the
+# pinned vmvarela/gh-tofu v1.13.12-rc.1 gh extension to record (stable v1.13.12 lacks
+# the git backend; remove the pin once a stable release includes it).
+# Never uses real registry credentials or remote state.
 # Regenerate with: make demo
 
 Require podman
@@ -16,11 +18,18 @@ Output "docs/assets/oras.gif"
 Hide
 Type 'PROMPT="demo %# "'
 Enter
+Type 'export GH_NO_UPDATE_NOTIFIER=1'
+Enter
+# Pin to the rc because stable v1.13.12 lacks the git backend; drop --pin when a
+# stable release includes it.
+Type 'gh extension remove tofu >/dev/null 2>&1 || true'
+Enter
+Type 'gh extension install vmvarela/gh-tofu --pin v1.13.12-rc.1 >/dev/null 2>&1'
+Enter
+Sleep 90s
 Type 'export CHECKPOINT_DISABLE=1'
 Enter
 Type 'DEMO=$(mktemp -d)'
-Enter
-Type 'mkdir -p "$DEMO/bin" && ln -s "$PWD/dist/gh-tofu" "$DEMO/bin/tofu" && export PATH="$DEMO/bin:$PATH"'
 Enter
 # Empty auth file: this disposable local registry needs no credentials, and the
 # demo must not read any local credential store.
@@ -81,16 +90,16 @@ Sleep 500ms
 Type 'cat backend.tf'
 Enter
 Sleep 2s
-Type 'tofu init'
+Type 'gh tofu init'
 Enter
 Sleep 6s
-Type 'tofu apply -auto-approve'
+Type 'gh tofu apply -auto-approve'
 Enter
 Sleep 8s
-Type 'tofu output'
+Type 'gh tofu output'
 Enter
 Sleep 3s
-Type 'tofu history list'
+Type 'gh tofu history list'
 Enter
 Sleep 6s
 
