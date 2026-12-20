@@ -132,6 +132,10 @@ gh tofu plan
 gh tofu apply
 ```
 
+![ORAS backend against a disposable local registry](docs/assets/oras.gif)
+
+[ORAS backend demo tape](docs/demos/oras.tape)
+
 ## Authentication (ORAS)
 
 The backend and the first-run assistant use the same credentials. The assistant never
@@ -200,6 +204,10 @@ terraform {
   }
 }
 ```
+
+![Git backend with encrypted state and workspace isolation](docs/assets/git.gif)
+
+[Git backend demo tape](docs/demos/git.tape)
 
 `repository` is read from the backend block or `-backend-config`; embedded
 credentials in https/file URLs, a query and a fragment are rejected. (The literal-only and

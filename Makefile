@@ -1,4 +1,4 @@
-.PHONY: build verify e2e-oras e2e-ghcr update-oras-state clean
+.PHONY: build verify e2e-oras e2e-ghcr update-oras-state clean demo
 
 build:
 	./scripts/build.sh
@@ -15,6 +15,11 @@ e2e-ghcr:
 update-oras-state:
 	@test -n "$(VERSION)" || (echo "Usage: make update-oras-state VERSION=vX.Y.Z" >&2; exit 2)
 	bash ./scripts/update-oras-state.sh "$(VERSION)"
+
+demo:
+	vhs validate docs/demos/oras.tape docs/demos/git.tape
+	vhs docs/demos/oras.tape
+	vhs docs/demos/git.tape
 
 clean:
 	rm -rf dist
