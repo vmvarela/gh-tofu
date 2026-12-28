@@ -1,11 +1,9 @@
-# Applies encrypted state to a disposable local git repository and shows
-# workspace isolation with the git backend.
-# Prerequisites: git. The tape installs the pinned vmvarela/gh-tofu
-# v1.13.12-rc.1 gh extension to record (stable v1.13.12 lacks the git backend;
-# remove the pin once a stable release includes it).
-# The passphrase is synthetic and demo-only; a real setup exports its own
-# TF_VAR_passphrase. Regenerate with: make demo
+# Applies encrypted state to a disposable local Git repository and shows workspace isolation.
+# Requires Git and an installed gh-tofu v1.13.14 extension. No extension changes.
+# The passphrase is synthetic; a real setup exports its own TF_VAR_passphrase.
+# Regenerate with: make demo
 
+Require gh
 Require git
 
 Set Shell "zsh"
@@ -20,20 +18,19 @@ Type 'PROMPT="demo %# "'
 Enter
 Type 'export GH_NO_UPDATE_NOTIFIER=1'
 Enter
-# Pin to the rc because stable v1.13.12 lacks the git backend; drop --pin when a
-# stable release includes it.
-Type 'gh extension remove tofu >/dev/null 2>&1 || true'
+Type 'export GH_NO_EXTENSION_UPDATE_NOTIFIER=1'
 Enter
-Type 'gh extension install vmvarela/gh-tofu --pin v1.13.12-rc.1 >/dev/null 2>&1'
+Type 'gh tofu version | head -n 1 | grep -Fx "OpenTofu v1.13.14" >/dev/null || exit 1'
 Enter
-Sleep 90s
-Type 'export CHECKPOINT_DISABLE=1'
+Type 'export CHECKPOINT_DISABLE=1; unset TF_DATA_DIR TF_WORKSPACE TF_ENCRYPTION'
 Enter
-Type 'DEMO=$(mktemp -d)'
+Type 'DEMO=$(mktemp -d) || exit 1'
 Enter
-Type 'mkdir -p "$DEMO/work"'
+Type 'unset TF_CLI_ARGS TF_CLI_ARGS_init TF_CLI_ARGS_apply TF_CLI_ARGS_output TF_CLI_ARGS_workspace TF_CLI_ARGS_history; export TF_IN_AUTOMATION=1 TF_CLI_CONFIG_FILE="$DEMO/tofurc"; touch "$TF_CLI_CONFIG_FILE"'
 Enter
-Type 'git init -q --bare "$DEMO/state.git"'
+Type 'cleanup() { rm -rf "$DEMO"; }; trap cleanup EXIT; mkdir -p "$DEMO/work"'
+Enter
+Type 'unset $(git rev-parse --local-env-vars); git init -q --bare "$DEMO/state.git" || exit 1'
 Enter
 # Synthetic passphrase for the recording only (OpenTofu requires at least 16 characters).
 Type 'export TF_VAR_passphrase=demo-only-passphrase-123'
@@ -144,6 +141,6 @@ Enter
 Sleep 4s
 
 Hide
-Type 'rm -rf "$DEMO"'
+Type 'cleanup; trap - EXIT'
 Enter
 Sleep 1s
