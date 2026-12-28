@@ -29,7 +29,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Keep the fixture independent of an operator's CLI configuration and workspace.
-unset TF_DATA_DIR TF_WORKSPACE TF_ENCRYPTION GIT_DIR GIT_WORK_TREE
+unset TF_DATA_DIR TF_WORKSPACE TF_ENCRYPTION
+while IFS= read -r name; do unset "$name"; done < <(git rev-parse --local-env-vars)
 for name in ${!TF_CLI_ARGS@} ${!TF_BACKEND_GIT_@}; do unset "$name"; done
 export TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1 TF_CLI_CONFIG_FILE="$WORK/tofurc"
 touch "$TF_CLI_CONFIG_FILE"
@@ -95,7 +96,9 @@ if reader history pull --output "$WORK/recovery.tfstate" 2 > "$WORK/overwrite.lo
   echo "ERROR: history pull overwrote an existing file" >&2
   exit 1
 fi
+grep -Fq "file exists" "$WORK/overwrite.log"
 cmp "$WORK/recovery.original" "$WORK/recovery.tfstate"
+reader history pull --output "$WORK/recovery-second.tfstate" 2
 python3 -I - "$WORK" "$FIRST_COMMIT" "$SECOND_COMMIT" <<'PY'
 import json
 import pathlib
@@ -115,6 +118,7 @@ assert first["lineage"] == second["lineage"] and first["serial"] < second["seria
 
 recovery = work / "recovery.tfstate"
 assert json.loads(recovery.read_text()) == first
+assert json.loads((work / "recovery-second.tfstate").read_text()) == second
 assert stat.S_IMODE(recovery.stat().st_mode) == 0o600
 PY
 
