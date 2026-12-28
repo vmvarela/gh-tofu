@@ -1,4 +1,4 @@
-.PHONY: build verify e2e-oras e2e-ghcr update-oras-state clean demo
+.PHONY: build verify e2e-oras e2e-git e2e-ghcr update-oras-state clean demo
 
 build:
 	./scripts/build.sh
@@ -8,6 +8,9 @@ verify:
 
 e2e-oras: build
 	bash ./scripts/e2e-oras.sh
+
+e2e-git: build
+	bash ./scripts/e2e-git.sh
 
 e2e-ghcr:
 	bash ./scripts/e2e-ghcr.sh

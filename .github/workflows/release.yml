@@ -179,6 +179,11 @@ jobs:
           GH_TOFU_BIN: ${{ runner.temp }}/gh-tofu
         run: bash ./scripts/e2e-oras.sh
 
+      - name: Verify Git backend lifecycle
+        env:
+          GH_TOFU_BIN: ${{ runner.temp }}/gh-tofu
+        run: bash ./scripts/e2e-git.sh
+
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
     needs: verify
