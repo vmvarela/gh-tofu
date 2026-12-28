@@ -1,11 +1,14 @@
 diff --git a/internal/backend/remote-state/git/client.go b/internal/backend/remote-state/git/client.go
-index 720ef10..62d9b69 100644
+index 720ef10..9874a9f 100644
 --- a/internal/backend/remote-state/git/client.go
 +++ b/internal/backend/remote-state/git/client.go
-@@ -89,18 +89,54 @@ func (c *RemoteClient) Get(ctx context.Context) (*remote.Payload, error) {
+@@ -89,19 +89,62 @@ func (c *RemoteClient) Get(ctx context.Context) (*remote.Payload, error) {
  	return &remote.Payload{MD5: sum[:], Data: data}, nil
  }
  
+-func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
+-	if c.maxStateSize > 0 && int64(len(data)) > c.maxStateSize {
+-		return fmt.Errorf("state is %d bytes, exceeding max_state_size of %d bytes", len(data), c.maxStateSize)
 +const maxStatePushAttempts = 8
 +
 +func (c *RemoteClient) verifyWriteLock(ctx context.Context) error {
@@ -18,70 +21,74 @@ index 720ef10..62d9b69 100644
 +	}
 +	if !ok || info == nil || info.ID != c.lockID {
 +		return fmt.Errorf("refusing to write state: this process no longer holds the state lock")
-+	}
+ 	}
+-	if c.lockID != "" {
+-		_, ok, info, err := c.fetchLock(ctx, c.lockBranch(), c.lockPath())
 +	return nil
 +}
 +
 +// Prove that the new tip only adds commits unrelated to the target state.
 +// Missing ancestry, merges, and a changed (even later restored) blob fail closed.
-+func (c *RemoteClient) unrelatedAdvance(tip, previous, blob plumbing.Hash) bool {
-+	for range maxStatePushAttempts {
-+		if tip == previous {
-+			return true
-+		}
-+		if tip == plumbing.ZeroHash {
++func (c *RemoteClient) unrelatedAdvance(tip, previous plumbing.Hash) bool {
++	path := c.statePath()
++	var blob plumbing.Hash
++	if previous != plumbing.ZeroHash {
++		var err error
++		blob, _, err = c.store.blobHash(previous, path)
+ 		if err != nil {
+-			return fmt.Errorf("refusing to write state: this process no longer holds the state lock: %w", err)
 +			return false
 +		}
-+		got, _, err := c.store.blobHash(tip, c.statePath())
++	}
++	for i := 0; tip != previous; i++ {
++		if i == maxStatePushAttempts || tip == plumbing.ZeroHash {
++			return false
++		}
++		got, _, err := c.store.blobHash(tip, path)
 +		if err != nil || got != blob {
 +			return false
 +		}
 +		commit, err := object.GetCommit(c.store.storage, tip)
 +		if err != nil || len(commit.ParentHashes) > 1 {
 +			return false
-+		}
-+		tip = plumbing.ZeroHash
-+		if len(commit.ParentHashes) == 1 {
-+			tip = commit.ParentHashes[0]
-+		}
-+	}
-+	return tip == previous
-+}
-+
- func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
- 	if c.maxStateSize > 0 && int64(len(data)) > c.maxStateSize {
- 		return fmt.Errorf("state is %d bytes, exceeding max_state_size of %d bytes", len(data), c.maxStateSize)
- 	}
--	if c.lockID != "" {
--		_, ok, info, err := c.fetchLock(ctx, c.lockBranch(), c.lockPath())
--		if err != nil {
--			return fmt.Errorf("refusing to write state: this process no longer holds the state lock: %w", err)
--		}
+ 		}
 -		if !ok || info == nil || info.ID != c.lockID {
 -			return fmt.Errorf("refusing to write state: this process no longer holds the state lock")
--		}
++		if len(commit.ParentHashes) == 0 {
++			tip = plumbing.ZeroHash
++		} else {
++			tip = commit.ParentHashes[0]
+ 		}
+ 	}
++	return true
++}
++
++func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
++	if c.maxStateSize > 0 && int64(len(data)) > c.maxStateSize {
++		return fmt.Errorf("state is %d bytes, exceeding max_state_size of %d bytes", len(data), c.maxStateSize)
++	}
 +	if err := c.verifyWriteLock(ctx); err != nil {
 +		return err
- 	}
++	}
  
  	tip, ok, err := c.store.fetchRef(ctx, c.ref)
-@@ -108,6 +144,7 @@ func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
- 		return err
+ 	if err != nil {
+@@ -109,13 +152,10 @@ func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
  	}
  	var current []byte
-+	var currentFound bool
  	if ok {
- 		b, found, err := c.store.readFile(tip, c.statePath())
+-		b, found, err := c.store.readFile(tip, c.statePath())
++		current, _, err = c.store.readFile(tip, c.statePath())
  		if err != nil {
-@@ -115,6 +152,7 @@ func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
+ 			return err
  		}
- 		if found {
- 			current = b
-+			currentFound = true
- 		}
+-		if found {
+-			current = b
+-		}
  	}
  	if c.expectRead {
-@@ -130,38 +168,59 @@ func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
+ 		var currentMD5 []byte
+@@ -130,38 +170,55 @@ func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
  		return fmt.Errorf("refusing to overwrite state that was not read in this process")
  	}
  
@@ -155,11 +162,7 @@ index 720ef10..62d9b69 100644
 +		if rerr != nil || !canRetry || newTip == tip {
 +			return err
 +		}
-+		var blob plumbing.Hash
-+		if currentFound {
-+			blob = plumbing.ComputeHash(plumbing.BlobObject, current)
-+		}
-+		if !c.unrelatedAdvance(newTip, tip, blob) {
++		if !c.unrelatedAdvance(newTip, tip) {
 +			return err
 +		}
 +		if err := c.verifyWriteLock(ctx); err != nil {
@@ -374,7 +377,7 @@ index 0dc28bc..9d0e6a8 100644
 +	}
 +}
 diff --git a/internal/backend/remote-state/git/store.go b/internal/backend/remote-state/git/store.go
-index 487baee..73b10f3 100644
+index 487baee..0a2cffb 100644
 --- a/internal/backend/remote-state/git/store.go
 +++ b/internal/backend/remote-state/git/store.go
 @@ -34,39 +34,14 @@ func newStore(repoURL string, auth func(context.Context) (transport.AuthMethod,
@@ -430,3 +433,70 @@ index 487baee..73b10f3 100644
  		Auth:       auth,
  	})
  	if err != nil && !errors.Is(err, gogit.NoErrAlreadyUpToDate) {
+@@ -138,55 +114,24 @@ func (s *store) blobHash(commitHash plumbing.Hash, p string) (plumbing.Hash, boo
+ }
+ 
+ func (s *store) readFile(commitHash plumbing.Hash, p string) ([]byte, bool, error) {
+-	commit, err := object.GetCommit(s.storage, commitHash)
++	hash, found, err := s.blobHash(commitHash, p)
++	if err != nil || !found {
++		return nil, false, err
++	}
++	blob, err := object.GetBlob(s.storage, hash)
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+-	tree, err := object.GetTree(s.storage, commit.TreeHash)
++	r, err := blob.Reader()
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+-	parts := strings.Split(p, "/")
+-	for i, part := range parts {
+-		idx := -1
+-		for j := range tree.Entries {
+-			if tree.Entries[j].Name == part {
+-				idx = j
+-				break
+-			}
+-		}
+-		if idx < 0 {
+-			return nil, false, nil
+-		}
+-		entry := tree.Entries[idx]
+-		if i == len(parts)-1 {
+-			if entry.Mode == filemode.Dir {
+-				return nil, false, nil
+-			}
+-			blob, err := object.GetBlob(s.storage, entry.Hash)
+-			if err != nil {
+-				return nil, false, err
+-			}
+-			r, err := blob.Reader()
+-			if err != nil {
+-				return nil, false, err
+-			}
+-			data, err := io.ReadAll(r)
+-			r.Close()
+-			if err != nil {
+-				return nil, false, err
+-			}
+-			return data, true, nil
+-		}
+-		if entry.Mode != filemode.Dir {
+-			return nil, false, nil
+-		}
+-		tree, err = object.GetTree(s.storage, entry.Hash)
+-		if err != nil {
+-			return nil, false, err
+-		}
++	data, err := io.ReadAll(r)
++	r.Close()
++	if err != nil {
++		return nil, false, err
+ 	}
+-	return nil, false, nil
++	return data, true, nil
+ }
+ 
+ func (s *store) listDirFiles(commitHash plumbing.Hash, dir string) ([]string, error) {
