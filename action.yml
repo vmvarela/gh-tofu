@@ -5,7 +5,7 @@ description: >-
 
 inputs:
   version:
-    description: Stable gh-tofu version, for example 1.13.2 or v1.13.2. Empty installs the latest stable release.
+    description: Stable gh-tofu version, for example 1.13.14 or v1.13.14. Empty installs the latest stable release.
     required: false
     default: ""
   install-dir:

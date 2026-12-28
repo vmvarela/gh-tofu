@@ -1,18 +1,20 @@
 # Writer model and recovery — `oras` and `git`
 
-gh-tofu 1.13.x (`oras` on oras-state v0.7.1). **At most one active writer per
-workspace state** (`apply`, `state push/mv/rm`, workspace delete publish state).
-`plan` locks by default (do not use `-lock=false` as a general workaround);
-`state pull`, `history *` never lock. Different workspaces: independent locks,
-parallel OK — unless they manage the same resources. Examples use `tofu`.
+At gh-tofu v1.13.14 (`oras` on oras-state v0.7.1), use
+**at most one active writer per workspace state** (`apply`, `state push/mv/rm`,
+workspace delete publish state). `plan` locks by default (do not use `-lock=false`
+as a general workaround); `state pull` and `history *` are read-only and do not lock.
+Different workspaces have independent locks, but Git writers sharing a state ref
+can still conflict: serialize them. Never use different workspaces to manage the
+same resources independently. Commands below use `gh-tofu` (or `gh tofu`).
 
 |                | `oras`                                          | `git`                                              |
 | -------------- | ----------------------------------------------- | -------------------------------------------------- |
 | Stores         | OCI manifests/tags in a registry                | `<state>/<ws>.tfstate` files on branch `<ref>`     |
 | Lock           | lock manifest tag, generation counter, TTL lease | commit on `locks/…` branch; `.lock` file ⇔ held    |
-| Write safety   | lock re-verified before write; tags last-writer-wins; fail closed | lock verified + compare-and-swap on blob MD5; refuse to write |
+| Write safety   | lock re-verified before write; tags last-writer-wins; fail closed | lock checked + blob MD5 comparison + fast-forward push; no atomic fencing |
 | History        | version tags, `max_versions` (GHCR never prunes) | commits on `<ref>`; never pruned; delete ≠ purge   |
-| Serial/lineage | both: Migrator ✓ real serial/lineage preserved and checked; `state push` rejects incompatible unless `-force` | same |
+| Serial/lineage | both expose state serial/lineage; `state push` checks incompatible snapshots unless `-force`; remote backend migration can create a new lineage | same |
 
 ```mermaid
 flowchart LR
@@ -60,7 +62,7 @@ Choose a TTL longer than your worst apply: expiry mid-apply ⇒ lock lost.
 
 ### External serialization (the lock detects, it does not schedule)
 
-- One pipeline per state repository; several pipelines sharing one ⇒ serialize externally across all of them.
+- One active pipeline per state; several pipelines sharing it ⇒ serialize externally across all of them.
 - GitHub Actions `concurrency` is repository-scoped (never sees other repos, forks or local runs): key the group by state repo + workspace, `cancel-in-progress: false` for applies; a newly queued run supersedes the pending one, and cancelling an apply mid-run can split it between the infra change and the state write.
 - Local writers are invisible to CI: CI-only or announce-and-lock (`-lock-timeout` waits to acquire, it does not fence the holder). Before changing `max_versions`, stop old runners and let retention finish.
 
@@ -102,8 +104,8 @@ version numbering; missing history stays missing.
 
 ### GitHub Actions (GHCR) example
 
-Synthetic only (`terraform_data`); replace `OWNER` and `<pinned>` (keep the
-action `version:` in sync), copy workflow to `.github/workflows/`; change the
+Synthetic only (`terraform_data`); replace `OWNER`, copy the workflow to
+`.github/workflows/`, and keep the action SHA and `version:` in sync. Change the
 `main` guard if your default branch differs. Explicit `confirm_apply` input
 required before apply.
 
@@ -131,9 +133,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: vmvarela/gh-tofu@d35456dfdbbd2d14319d43c2ab8e2388aa5eb806 # v1.13.9
+      - uses: vmvarela/gh-tofu@cb57165921a95ac99a850f9b15853b3e02d01361 # v1.13.14
         with:
-          version: "1.13.9"
+          version: "1.13.14"
       - run: gh-tofu init
         env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
       - run: gh-tofu plan -out=tfplan
@@ -144,7 +146,7 @@ jobs:
 
 - Package **private** (visibility ≠ repo visibility; verify after first publication). Existing package: **Package settings → Manage Actions access** → add workflow repo, grant write — a repo link alone is not enough; if first write cannot create it, bootstrap with an authorized publisher, grant access, re-run.
 - Least privilege: token permission *and* package access must both allow writing. Never upload state/plan/history as artifacts — they can contain secrets.
-- The example never deletes state; purging needs package-admin (`delete:packages`), keep it out of routine workflows. `max_versions = 0` disables history here; GHCR would not prune it if enabled.
+- The example never deletes state; purging needs permission to delete package versions (classic PAT `delete:packages`) and package-admin access; keep it out of routine workflows. `max_versions = 0` disables tagged history here, not untagged old copies; GHCR does not prune either automatically.
 
 ## Git
 
@@ -180,27 +182,43 @@ flowchart TD
 Contention is decided by refetching and reading the lock file — never by error
 text. The lock branch is **never deleted** (a delete carries no CAS and could
 remove a retaken lock; cost ≈2 tiny commits per cycle, one retained ref per
-workspace). No TTL: if a lock is force-unlocked under a live holder, the blob
-CAS turns a silent serial regression into a loud refusal.
+workspace). No TTL. Never force-unlock under a live holder: the lock ref and state ref are
+separate. A writer may have checked its lock just before it is lost. The blob
+comparison and non-fast-forward rejection reduce stale writes, but cannot fence
+a live process atomically. Different workspaces share a state ref and may race
+on the push even if each holds its lock; serialize writes to that ref. If using
+separate state refs in the same repository, also use distinct state prefixes
+because the lock branch names do not include the state ref.
 
-- One unsigned commit per write/delete. History is forever (`max_state_size`, default 256 MiB, only stops accidents); deleting a workspace removes the current file only — **delete is not a purge**.
+- One unsigned commit per write/delete. History remains unless rewritten
+  (`max_state_size` defaults to 256 MiB; GitHub rejects files over
+  [100 MiB](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github)).
+  Set a lower state size limit on GitHub, allowing for encryption overhead.
+  Deleting a workspace removes the current file only: **delete is not a purge**.
 - History versions: first-parent walk, one per commit where the blob exists and changed. `Digest` = commit hash (stable); `Version` = positional ordinal (1 = oldest), renumbers on rewrite. Listing fetches full history (`Depth: 0`) — costly on large repos.
 
 | Symptom | Action |
 | ------- | ------ |
-| lock held by a dead process | ID from error, or `git show origin/locks/<state>/<ws>.tfstate:<state>/<ws>.tfstate.lock` → `tofu force-unlock <LOCK_ID>` (pushes release commit; no branch surgery) |
-| stale write rejected | re-run; nothing was published |
+| lock held by a dead process | ID from error, or `git show origin/locks/<state>/<ws>.tfstate:<state>/<ws>.tfstate.lock` → `gh-tofu force-unlock <LOCK_ID>` (pushes release commit; no branch surgery) |
+| stale write rejected (or non-fast-forward/ambiguous push) | stop; secure any `errored.tfstate`, inspect remote state and reconcile actual infrastructure before retrying. Do not infer publication or infrastructure changes from the error alone. |
 | lock lost during `apply` | keep `errored.tfstate` secured → reconcile vs remote + real infra → push only if still newest (`state push` rejects incompatible serial/lineage unless `-force`; if superseded, the current state wins — never `-force` over it); do not just re-run |
 | empty repo / missing ref | reads = empty state; first write bootstraps orphan root commits |
-| corrupt/hand-edited state | fix in a normal commit (tip blob is the state); roll back with `git revert` — no `history restore`; `history show` only reads |
+| corrupt/hand-edited state | preserve the current state and commits, inspect history and reconcile actual infrastructure. Use a reviewed recovery via the CLI with serial/lineage checks; `git revert` alone can restore stale state and bypass those checks. `history show` only reads. |
 | lock branch left after workspace delete | harmless (no `.lock` file); reused next lock |
 
 Operating requirements:
 
 - Repo first: `gh repo create <owner>/<name>-tfstate --private` (GitHub does not create it on push).
-- No branch protection / required checks / signed commits on `<ref>` or `locks/*` — pushes are direct, commits unsigned.
+- Rules on `<ref>` and `locks/*` must allow direct unsigned fast-forward pushes.
+  Do not require PRs, signed commits or checks that block those pushes. Where
+  supported, block force pushes and branch deletions without disabling unrelated
+  protections ([GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)).
 - Identity: `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL` → OS user → `gh-tofu <gh-tofu@localhost>`; set env vars in CI.
-- Write access = can rewrite history: private repo, few writers, protected identity.
+- Use a separate private state repository, few writers and a protected automation
+  identity. Write access may permit history changes if force pushes are allowed.
+  See [Git authentication in CI](usage.md#git-authentication-in-ci).
+
+For changing backends with an existing state, see the [migration guide](usage.md#migrate-an-existing-state).
 
 ### Migrating from the terraform-backend-git daemon
 

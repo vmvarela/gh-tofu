@@ -1,349 +1,142 @@
 # gh-tofu
 
-gh-tofu is a GitHub-first distribution of [OpenTofu](https://opentofu.org) with
-`oras` and `git` state backends. ORAS stores state, locks and retained state history as
-OCI artifacts in a registry such as GitHub Container Registry (GHCR); git stores them
-as files and commits in a Git repository.
+**Remote OpenTofu state, using only GitHub.**
 
-> **Not affiliated.** gh-tofu is an independent project. It is not affiliated with,
-> endorsed by, or sponsored by GitHub or the OpenTofu project. OpenTofu names are used
-> only to describe the software that gh-tofu distributes.
+Store your Terraform/OpenTofu infrastructure state in a private GitHub Container
+Registry (GHCR) package or a private Git repository. No S3 bucket, database,
+dedicated state server or additional cloud storage service to provision.
 
-gh-tofu wraps one pinned OpenTofu release. Its version matches that OpenTofu release.
+gh-tofu is an independent distribution of [OpenTofu](https://opentofu.org/), with
+two extra state backends. Keep your usual configurations, providers and
+`init` / `plan` / `apply` workflow. Use gh-tofu wherever you use one of these
+backends: stock Terraform and OpenTofu cannot open them directly.
 
-## Forms
+[Download v1.13.14](https://github.com/vmvarela/gh-tofu/releases/tag/v1.13.14)
+· [Usage reference](docs/usage.md) · [Writer model and recovery](docs/writer-model-and-recovery.md)
 
-- **GitHub CLI extension**: `gh tofu`.
-- **Standalone executable**: `gh-tofu`, from the release assets.
-- **Optional `tofu` command**: a symlink to `gh-tofu`, created by you.
+## Quick start (GHCR)
 
-## Install
-
-### GitHub CLI extension
+Authenticate with [GitHub CLI](https://cli.github.com/) first. Your token needs
+package read/write access ([authentication details](docs/usage.md#authentication-oras)).
+Install the extension:
 
 ```sh
 gh extension install vmvarela/gh-tofu
 ```
 
-The extension uses the release asset for your platform, including Windows.
-
-### Installer script (Linux and macOS, amd64 and arm64)
-
-```sh
-curl -sSfL https://raw.githubusercontent.com/vmvarela/gh-tofu/master/scripts/install.sh | sh
-```
-
-- Installs only `gh-tofu` into `INSTALL_DIR` (default `/usr/local/bin`). Use a writable
-  directory if you do not have root access.
-- Installs the latest stable release by default. Set `VERSION` to pin a version, for example `VERSION=1.13.2`.
-- Verifies the download against `sha256sums.txt` before installing.
-
-```sh
-curl -sSfL https://raw.githubusercontent.com/vmvarela/gh-tofu/master/scripts/install.sh | INSTALL_DIR="$HOME/.local/bin" sh
-```
-
-### Standalone binary
-
-Download `gh-tofu-<os>-<arch>` (or `gh-tofu-windows-amd64.exe`) from the release, and check
-it against `sha256sums.txt`. Then make it executable and put it on your `PATH`.
-
-Verify the downloaded release asset's provenance attestation with GitHub CLI:
-
-```sh
-gh attestation verify <asset> --repo vmvarela/gh-tofu
-```
-
-This requires GitHub CLI v2.67.0 or newer.
-
-Optional `tofu` command:
-
-```sh
-ln -s gh-tofu tofu
-```
-
-### GitHub Action (Linux and macOS runners)
-
-The composite action installs `gh-tofu` and adds it to `PATH`. It does not run OpenTofu,
-configure state, or handle credentials.
-
-```yaml
-- uses: vmvarela/gh-tofu@<ref>
-  with:
-    version: "1.13.2"        # optional; empty installs the latest stable release
-    install-dir: ""          # optional; empty uses $RUNNER_TEMP/gh-tofu-bin, which later steps in the job reuse
-```
-
-Pin `<ref>` to a tag or commit.
-
-## First run
-
-`gh tofu init` in an interactive terminal offers to set up a state backend when the
-root module has no `backend` or `cloud` block:
-
-1. It asks whether to set up the backend. The default is no, and declining writes no file.
-2. It asks which backend to use — `oras` or `git`; the default is `oras`.
-3. It asks for the repository, pre-filled with a suggestion when `origin` is a
-   `github.com` HTTPS or SSH URL. For ORAS the suggestion is
-   `ghcr.io/<owner>/<repo>-tfstate`, plus the module's subdirectory inside the
-   repository. For git it preserves the origin's form:
-   `https://github.com/<owner>/<repo>-tfstate(.git)` or
-   `git@github.com:<owner>/<repo>-tfstate.git`; in a submodule it puts the module prefix in the
-   generated `state` attribute. Edit it before accepting. Other hosts, host aliases
-   and GitHub Enterprise URLs produce no suggestion.
-4. It writes `backend.tf` in the working directory, or `backend.gh-tofu.tf`,
-   `backend.gh-tofu-2.tf` and so on when that name is taken. Existing files are never
-   overwritten. An invalid location fails immediately without writing a file.
-
-OpenTofu then runs its normal backend migration and confirmation prompts. gh-tofu does
-not inspect, copy, delete or change state itself. If init or migration fails, the
-generated file is kept so you can fix the error and run `gh tofu init` again.
-
-The assistant is skipped when a `backend` or `cloud` block already exists, and in
-non-interactive use: no terminal, `-input=false`, `TF_INPUT=0`, `-backend=false`,
-`-json`, `-backend-config`, or `-force-copy`. CI must configure the backend explicitly.
-
-> An ORAS-configured directory requires gh-tofu. Stock Terraform and OpenTofu builds do
-> not include the `oras` or `git` backends and fail on these configurations.
-
-## Configure the ORAS backend
-
-The state repository is required. It must be a plain string literal in the HCL backend
-block, in the form `<registry>/<repository>`, without a tag or digest. Variables, locals,
-functions, and `null` are rejected, and so are values from environment variables such as
-`TF_VAR_*`. `-backend-config` cannot set or override it: `init` fails if the block omits
-it, or if `-backend-config` supplies it, whether as an argument or in a file. Other options
-may still come from `-backend-config`.
-In `.tf.json` files, a repository value that contains a `${` or `%{` template sequence is
-rejected too, including escaped forms such as `$${`. A plain JSON string is accepted.
+Create a directory for this example and save the following as `main.tf`.
+Replace `OWNER` with your GitHub user or organization. Use a new private package
+name; verify its visibility before storing any real state.
 
 ```hcl
 terraform {
   backend "oras" {
-    repository = "ghcr.io/my-org/infra-state"
+    repository = "ghcr.io/OWNER/gh-tofu-demo-state"
   }
 }
-```
 
-Then run the usual workflow:
+resource "terraform_data" "example" {
+  input = "Hello, GitHub!"
+}
+
+output "message" {
+  value = terraform_data.example.output
+}
+```
 
 ```sh
 gh tofu init
 gh tofu plan
 gh tofu apply
+gh tofu output -raw message
 ```
 
-![ORAS backend against a disposable local registry](docs/assets/oras.gif)
+Expected output: `Hello, GitHub!`. The example creates no cloud resources;
+the state is stored in GHCR. The first write can create the package if your
+credentials and organization settings permit it.
 
-[ORAS backend demo tape](docs/demos/oras.tape)
+![ORAS backend demo using a disposable local registry](docs/assets/oras.gif)
 
-## Authentication (ORAS)
+*Recording uses a local registry to keep the demonstration reproducible; the
+example above uses GitHub itself.*
 
-The backend and the first-run assistant use the same credentials. The assistant never
-asks for or stores a registry token; it only writes the repository location.
+## Choose your backend
 
-For `ghcr.io`, gh-tofu tries these sources in order and uses the first token it finds:
-
-1. `GH_TOKEN`
-2. `GITHUB_TOKEN`
-3. `gh auth token --hostname github.com`, run non-interactively with a 10-second limit.
-4. OCI/Docker credentials: the registry credentials configured for OpenTofu, Docker-style
-   `config.json`, and Docker credential helpers.
-
-If no GitHub token is found, or the `gh` call fails, gh-tofu logs a warning and falls
-back to step 4. A rejected token is not retried with other credentials.
-
-For `ghcr.io`, credentials go only over HTTPS to the `ghcr.io` token endpoint and registry
-API. During explicit tag deletion they also go to the GitHub Packages API calls that list
-and delete that package's versions on `api.github.com`. No other host or path receives them.
-Other registries use step 4 only. Their token requests go over HTTPS. With `insecure`,
-credentials go only to the registry host.
-
-## GitHub Actions and GHCR example
-
-> State and retained history can contain secrets. Keep the GHCR package
-> private; never upload state/plan files as workflow artifacts.
-
-Copyable synthetic example (config + manual workflow, no cloud resources):
-[GitHub Actions (GHCR) example](docs/writer-model-and-recovery.md#github-actions-ghcr-example).
-Explicit confirmation before apply; permissions `contents: read` +
-`packages: write`; package private + Actions access granted on the package
-settings. The example never deletes state — purging needs package-admin
-(`delete:packages`). GitHub Actions `concurrency` is still scoped to one
-repository; see [writer and recovery limits](docs/writer-model-and-recovery.md#oras).
-
-## ORAS backend options
-
-| Option | Default | Meaning |
+| | ORAS (recommended for GitHub Actions) | Git |
 | --- | --- | --- |
-| `repository` | required | OCI repository that holds the state, set only in the HCL backend block. No tag or digest. `-backend-config` and environment variables cannot set it. |
-| `compression` | `none` | `none` or `gzip`. |
-| `lock_ttl` | `0` | Lock lease in seconds. `0` disables automatic stale-lock clearing. |
-| `max_versions` | `0` | Number of state versions to retain. `0` disables history. |
-| `max_state_size` | `0` | Maximum state size in bytes. `0` uses the 256 MiB default. |
-| `ca_file` | unset | PEM CA bundle to trust for the registry. |
-| `insecure` | `false` | Plain HTTP and skipped TLS verification. Use only for local test registries. Rejected for `ghcr.io`. With `insecure`, credentials go only to the registry host. |
-| `retry_max`, `retry_wait_min`, `retry_wait_max` | `2`, `1`, `30` | Retries for transient registry errors. These settings do not control lock acquisition: oras-state retries individual steps, and gh-tofu does not retry the whole acquisition. Waits are in seconds. |
-| `rate_limit`, `rate_limit_burst` | `0`, `0` | Registry requests per second. `0` disables rate limiting. |
+| Storage | Private GHCR package | Private Git repository |
+| Setup | Package access, no state repo to create | Create a state repo first |
+| Authentication in CI | `GITHUB_TOKEN` with package write access | Repository-specific write credential |
+| History | Optional retained versions; explicit GHCR cleanup | Git commits; retained until history is rewritten |
+| Concurrency | Serialize writers per state | Serialize writes sharing a state branch |
 
-## Git backend
+Both backends support state locking, workspaces and read-only history. Both work
+with compatible non-GitHub servers too. [Limits and recovery](docs/writer-model-and-recovery.md).
 
-gh-tofu also ships a native `git` backend that stores state as files in a Git
-repository, one commit per write. It is a port of the storage and locking core of
-[terraform-backend-git](https://github.com/plumber-cd/terraform-backend-git)
-(Apache-2.0), without its HTTP daemon: there is no server to run, and state
-encryption is left to OpenTofu's native `encryption` block. State history is
-the commit history of the state ref: `tofu history list` / `tofu history show`
-work through the same generic `statemgr.History` interface as ORAS.
+## Prefer Git?
+
+Create a dedicated private state repository on GitHub (change `OWNER`):
+
+```sh
+gh repo create OWNER/gh-tofu-demo-state --private
+```
+
+Instead of the ORAS backend block above, use:
 
 ```hcl
 terraform {
   backend "git" {
-    repository = "https://github.com/my-org/tf-state.git"
-    ref        = "main"      # optional, default "main"
-    state      = "tfstate"   # optional prefix, default "tfstate"
+    repository = "https://github.com/OWNER/gh-tofu-demo-state.git"
   }
 }
 ```
 
-![Git backend with encrypted state and workspace isolation](docs/assets/git.gif)
+Run the same `init`, `plan` and `apply` workflow. Your credentials must grant
+write access to the state repository. The backend creates its state branch
+on the first write.
 
-[Git backend demo tape](docs/demos/git.tape)
+![Git backend demo with encrypted state and workspace isolation](docs/assets/git.gif)
 
-`repository` is read from the backend block or `-backend-config`; embedded
-credentials in https/file URLs, a query and a fragment are rejected. (The literal-only and
-`-backend-config` restrictions described under *Configure the ORAS backend* apply
-to ORAS.)
-Supported endpoints are `https://`, `ssh://`, scp-like `git@host:path` and
-`file://` (or a local path, mainly for tests and air-gapped use). The state
-file for workspace `<name>` is `<state>/<name>.tfstate` on branch `<ref>`; an
-empty repository or missing ref reads as empty state, and the first write
-creates the branch as an orphan root commit.
+*Recording uses a disposable local Git repository.*
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `repository` | required | Git repository URL (backend block or `-backend-config`). |
-| `ref` | `main` | Branch holding the state files. |
-| `state` | `tfstate` | Path prefix inside the repository; one `<workspace>.tfstate` file per workspace. |
-| `max_state_size` | `0` | Maximum state size in bytes (`TF_BACKEND_GIT_MAX_STATE_SIZE`). `0` uses the 256 MiB default. A larger blob stays in the repository history forever. |
-| `insecure_host_key` | `false` | SSH only: skip `known_hosts` verification. Off is the default. |
+## Already using Terraform or OpenTofu?
 
-Authentication is picked by endpoint scheme on every operation. For HTTPS it
-tries `GIT_USERNAME` with `GIT_PASSWORD`/`GIT_PASSWORD_FILE`, then — for
-`github.com` only — `GITHUB_TOKEN`/`GITHUB_TOKEN_FILE`, `GH_TOKEN` and
-`gh auth token`; tokens are
-never sent to other hosts. For SSH it uses ssh-agent when `SSH_AUTH_SOCK` is
-set and the agent holds at least one identity; an unreachable or empty agent
-falls back to the `SSH_PRIVATE_KEY` path (default `~/.ssh/id_rsa`). A key with
-a passphrase needs an agent. `file://` never authenticates, and host keys are
-verified against `known_hosts` by default.
+Use `gh tofu init` in an existing root module without a backend to get an
+interactive setup prompt. For an existing state, follow the
+[migration guide](docs/usage.md#migrate-an-existing-state), including a backup
+and a no-change plan. Terraform compatibility follows the pinned OpenTofu release;
+do not assume all Terraform versions or encrypted states are interchangeable.
 
-Locks live on branches `locks/<state>/<workspace>.tfstate` and are never
-deleted; there is no lock TTL — an orphaned lock is cleared with
-`tofu force-unlock <LOCK_ID>`. Writes refuse to proceed if the lock was lost.
-Commits are unsigned, so do not enable branch protection or signed-commit
-requirements on the state ref or on `locks/*`. See the
-[git section](docs/writer-model-and-recovery.md#git) of *Writer model and
-recovery*, including migrating state from the terraform-backend-git daemon.
+## GitHub Actions and other installation options
 
-The first-run `init` assistant offers a choice between the ORAS and git
-backends. For a `github.com` origin it suggests the origin's form
-(`https://github.com/<owner>/<repo>-tfstate(.git)` or
-`git@github.com:<owner>/<repo>-tfstate.git`) and, in a submodule, puts the
-module prefix in the generated `state`
-attribute. The state repository must already exist — unlike GHCR, GitHub does
-not create it on first push; the prompt includes the
-`gh repo create <owner>/<name>-tfstate --private` hint.
+Install the binary in a Linux or macOS Actions job:
 
-A git history version is a commit on the state ref where the workspace's
-state file exists and changed (walked first-parent from the tip). In
-`tofu history` output, `Digest` is the stable commit hash, while `Version`
-is a positional ordinal (1 = oldest) that renumbers if history is rewritten.
-Listing history fetches the full ref history (Depth 0), which is noticeable
-on large state repositories. Deleting a workspace removes its state file but
-does not purge history: old blobs stay reachable in `git log` until the
-repository history is rewritten.
-
-## State history
-
-For git, history is always the ref's commit history (see *Git backend* above).
-For ORAS, with `max_versions` greater than `0`, the backend publishes retained
-state versions. You can inspect them without knowing the OCI tag layout:
-
-```sh
-gh tofu history list
-gh tofu history list --json
-gh tofu history show 3
-gh tofu history show --json 3
-gh tofu history pull --output recovery.tfstate 3
+```yaml
+- uses: vmvarela/gh-tofu@cb57165921a95ac99a850f9b15853b3e02d01361 # v1.13.14
+  with:
+    version: "1.13.14"
 ```
 
-- `history list` shows metadata only, never state contents.
-- `history show` prints one retained state.
-- `history pull` writes one version to a new file with mode `0600`. It never overwrites
-  an existing file.
+See the complete [GHCR workflow](docs/writer-model-and-recovery.md#github-actions-ghcr-example),
+[Git authentication in CI](docs/usage.md#git-authentication-in-ci), or
+[standalone installation](docs/usage.md#install) for Linux, macOS and Windows.
 
-Backends without this capability return a clear error. History is read-only. Restore and
-per-version deletion are not provided; the next section covers garbage collection on GHCR.
+## Protect your state
 
-## Purging unused GHCR package versions
+- Keep the package or repository private; state, plans and history may contain secrets.
+- Use [OpenTofu state encryption](https://opentofu.org/docs/language/state/encryption/)
+  when appropriate and retain a secure backup of the key.
+- Use one active writer per state. ORAS locks are cooperative, not strict
+  distributed fencing. Git writes to the same branch can conflict.
+- Deletion is not a purge of historical data. Review the
+  [writer model and recovery](docs/writer-model-and-recovery.md) before production use.
 
-`ghcr.io` rejects OCI manifest deletion, so `max_versions` cannot prune anything there:
-every state write, lock and unlock leaves the previous package version untagged.
-`gh tofu oras purge` deletes those leftovers in place. The repository keeps its name, so
-there is no HCL change and no `init -reconfigure`.
+## More information
 
-```sh
-gh tofu oras purge          # dry run: lists what would be deleted
-gh tofu oras purge -apply   # deletes the listed versions
-```
+- [Usage reference](docs/usage.md): installation, migration, authentication,
+  configuration, history, cleanup and tests.
+- [Writer model and recovery](docs/writer-model-and-recovery.md): operational
+  guarantees and troubleshooting.
+- [Report a problem or suggest an improvement](https://github.com/vmvarela/gh-tofu/issues).
 
-Candidates are versions with no tags and older than ten minutes, plus retained history
-beyond `max_versions`. The command refuses to run while a lock is live, always keeps at
-least one tagged version (GHCR rejects deleting the last one), re-reads the live tag set
-right before deleting, and verifies the surviving state, marker and history manifests
-afterwards.
-
-It only works on `ghcr.io` and needs a token with `delete:packages` plus admin access to
-the package. A `plan`/`apply` token usually has neither, which is why purge is always
-explicit. Lock detection is cooperative: drain the writers before `-apply`.
-
-## Data safety and limits (ORAS)
-
-The supported writer model, and how to recover after lost locks, expired
-leases or failed publications, is documented per backend in
-[Writer model and recovery](docs/writer-model-and-recovery.md)
-([ORAS](docs/writer-model-and-recovery.md#oras) ·
-[git](docs/writer-model-and-recovery.md#git)).
-
-- gh-tofu does not retry a whole state or workspace delete, because a retry could delete
-  state that another process wrote in the meantime. On `ghcr.io`, oras-state can retry the
-  package-version DELETE for the same version ID, up to three attempts, when GitHub
-  reports that version as not yet deletable (HTTP 404). If a delete reports an error,
-  check the registry before you run it again.
-- Registry tags are last-writer-wins. Locks are verified before each write, but there is
-  no strict distributed compare-and-swap. If a mutable tag moved or became ambiguous, the
-  write stops instead of being retried blindly.
-- If a lock was lost or its lease expired, gh-tofu refuses to write state
-  (`refusing to write state`).
-- If history publication fails after the state was written, the command reports an error.
-  Do not assume the write fully failed, and do not assume the state is still current,
-  because another writer may have superseded it.
-- Before you enable or change retention, stop older writers and let their background
-  retention finish. A new process does not fence old processes.
-- On `ghcr.io`, history is published and readable, but it is not pruned automatically.
-  `max_versions` does not cap history there, and it can grow without limit. On other
-  registries, pruning is best-effort.
-
-## Live GHCR CLI lifecycle test
-
-The normal `verify` workflow uses a disposable local registry. To test the CLI against GHCR, run the `GHCR CLI lifecycle` workflow manually from `master` and set `run_ghcr_e2e` to `true`. It rejects other repositories and refs, and gives package-write permission only to this job.
-
-Before the first run, configure the test package `ghcr.io/vmvarela/gh-tofu-e2e` for this repository and create a separate `gh-tofu-e2e-anchor` workspace. The workflow must have package-admin access to delete package versions; `packages: write` alone is not enough. Keep the anchor intact. The test uses synthetic state in a unique run-and-attempt workspace; never point it at a real state repository.
-
-Cleanup removes only the run's tagged workspace; it does not delete the package. GHCR may retain untagged package versions and does not prune this history. The job fails and reports the package, workspace and run IDs if it cannot confirm workspace deletion. Do not delete the whole package to clean up a run.
-
-After an authorized successful run, record its Actions URL and cleanup outcome in issue #5. Do not include state contents or credentials in the report.
-
-## License
-
-See [LICENSE](LICENSE).
+gh-tofu is independent of GitHub and OpenTofu. See [LICENSE](LICENSE).
