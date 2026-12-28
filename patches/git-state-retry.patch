@@ -1,0 +1,502 @@
+diff --git a/internal/backend/remote-state/git/client.go b/internal/backend/remote-state/git/client.go
+index 720ef10..9874a9f 100644
+--- a/internal/backend/remote-state/git/client.go
++++ b/internal/backend/remote-state/git/client.go
+@@ -89,19 +89,62 @@ func (c *RemoteClient) Get(ctx context.Context) (*remote.Payload, error) {
+ 	return &remote.Payload{MD5: sum[:], Data: data}, nil
+ }
+ 
+-func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
+-	if c.maxStateSize > 0 && int64(len(data)) > c.maxStateSize {
+-		return fmt.Errorf("state is %d bytes, exceeding max_state_size of %d bytes", len(data), c.maxStateSize)
++const maxStatePushAttempts = 8
++
++func (c *RemoteClient) verifyWriteLock(ctx context.Context) error {
++	if c.lockID == "" {
++		return nil
++	}
++	_, ok, info, err := c.fetchLock(ctx, c.lockBranch(), c.lockPath())
++	if err != nil {
++		return fmt.Errorf("refusing to write state: this process no longer holds the state lock: %w", err)
++	}
++	if !ok || info == nil || info.ID != c.lockID {
++		return fmt.Errorf("refusing to write state: this process no longer holds the state lock")
+ 	}
+-	if c.lockID != "" {
+-		_, ok, info, err := c.fetchLock(ctx, c.lockBranch(), c.lockPath())
++	return nil
++}
++
++// Prove that the new tip only adds commits unrelated to the target state.
++// Missing ancestry, merges, and a changed (even later restored) blob fail closed.
++func (c *RemoteClient) unrelatedAdvance(tip, previous plumbing.Hash) bool {
++	path := c.statePath()
++	var blob plumbing.Hash
++	if previous != plumbing.ZeroHash {
++		var err error
++		blob, _, err = c.store.blobHash(previous, path)
+ 		if err != nil {
+-			return fmt.Errorf("refusing to write state: this process no longer holds the state lock: %w", err)
++			return false
++		}
++	}
++	for i := 0; tip != previous; i++ {
++		if i == maxStatePushAttempts || tip == plumbing.ZeroHash {
++			return false
++		}
++		got, _, err := c.store.blobHash(tip, path)
++		if err != nil || got != blob {
++			return false
++		}
++		commit, err := object.GetCommit(c.store.storage, tip)
++		if err != nil || len(commit.ParentHashes) > 1 {
++			return false
+ 		}
+-		if !ok || info == nil || info.ID != c.lockID {
+-			return fmt.Errorf("refusing to write state: this process no longer holds the state lock")
++		if len(commit.ParentHashes) == 0 {
++			tip = plumbing.ZeroHash
++		} else {
++			tip = commit.ParentHashes[0]
+ 		}
+ 	}
++	return true
++}
++
++func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
++	if c.maxStateSize > 0 && int64(len(data)) > c.maxStateSize {
++		return fmt.Errorf("state is %d bytes, exceeding max_state_size of %d bytes", len(data), c.maxStateSize)
++	}
++	if err := c.verifyWriteLock(ctx); err != nil {
++		return err
++	}
+ 
+ 	tip, ok, err := c.store.fetchRef(ctx, c.ref)
+ 	if err != nil {
+@@ -109,13 +152,10 @@ func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
+ 	}
+ 	var current []byte
+ 	if ok {
+-		b, found, err := c.store.readFile(tip, c.statePath())
++		current, _, err = c.store.readFile(tip, c.statePath())
+ 		if err != nil {
+ 			return err
+ 		}
+-		if found {
+-			current = b
+-		}
+ 	}
+ 	if c.expectRead {
+ 		var currentMD5 []byte
+@@ -130,38 +170,55 @@ func (c *RemoteClient) Put(ctx context.Context, data []byte) error {
+ 		return fmt.Errorf("refusing to overwrite state that was not read in this process")
+ 	}
+ 
+-	var baseTree plumbing.Hash
+-	var baseExists bool
+-	var parents []plumbing.Hash
+-	if ok {
+-		commit, err := object.GetCommit(c.store.storage, tip)
++	for attempt := 1; ; attempt++ {
++		var baseTree plumbing.Hash
++		var parents []plumbing.Hash
++		if ok {
++			commit, err := object.GetCommit(c.store.storage, tip)
++			if err != nil {
++				return err
++			}
++			baseTree = commit.TreeHash
++			parents = []plumbing.Hash{tip}
++		}
++		tree, err := c.store.updatePath(baseTree, ok, c.statePath(), data, false)
+ 		if err != nil {
+ 			return err
+ 		}
+-		baseTree = commit.TreeHash
+-		baseExists = true
+-		parents = []plumbing.Hash{tip}
+-	}
+-	tree, err := c.store.updatePath(baseTree, baseExists, c.statePath(), data, false)
+-	if err != nil {
+-		return err
+-	}
+-	h, err := c.store.commitTree(tree, parents, fmt.Sprintf("Update state for workspace %q", c.workspace))
+-	if err != nil {
+-		return err
+-	}
+-	if err := c.store.pushRef(ctx, c.ref, h); err != nil {
+-		newTip, newOK, ferr := c.store.fetchRef(ctx, c.ref)
+-		if ferr == nil && newOK {
+-			got, found, rerr := c.store.readFile(newTip, c.statePath())
+-			if rerr == nil && found && bytes.Equal(got, data) {
+-				sum := md5.Sum(data)
+-				c.expectRead = true
+-				c.expectMD5 = sum[:]
+-				return nil
+-			}
++		h, err := c.store.commitTree(tree, parents, fmt.Sprintf("Update state for workspace %q", c.workspace))
++		if err != nil {
++			return err
+ 		}
+-		return err
++		err = c.store.pushRef(ctx, c.ref, h)
++		if err == nil {
++			break
++		}
++
++		// Never retry unlocked writes or after the budget is exhausted. Fetch
++		// enough ancestry only after a failed push, never on the normal path.
++		canRetry := c.lockID != "" && attempt < maxStatePushAttempts
++		depth := 1
++		if canRetry {
++			depth = maxStatePushAttempts
++		}
++		newTip, newOK, ferr := c.store.fetchRefDepth(ctx, c.ref, depth)
++		if ferr != nil || !newOK {
++			return err
++		}
++		got, found, rerr := c.store.readFile(newTip, c.statePath())
++		if rerr == nil && found && bytes.Equal(got, data) {
++			break
++		}
++		if rerr != nil || !canRetry || newTip == tip {
++			return err
++		}
++		if !c.unrelatedAdvance(newTip, tip) {
++			return err
++		}
++		if err := c.verifyWriteLock(ctx); err != nil {
++			return err
++		}
++		tip, ok = newTip, true
+ 	}
+ 	sum := md5.Sum(data)
+ 	c.expectRead = true
+diff --git a/internal/backend/remote-state/git/git_test.go b/internal/backend/remote-state/git/git_test.go
+index 0dc28bc..9d0e6a8 100644
+--- a/internal/backend/remote-state/git/git_test.go
++++ b/internal/backend/remote-state/git/git_test.go
+@@ -2,13 +2,16 @@ package git
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"errors"
++	"fmt"
+ 	"slices"
+ 	"strings"
+ 	"testing"
+ 
+ 	gogit "github.com/go-git/go-git/v5"
+ 	"github.com/go-git/go-git/v5/plumbing"
++	"github.com/go-git/go-git/v5/plumbing/transport"
+ 
+ 	"github.com/opentofu/opentofu/internal/backend"
+ 	"github.com/opentofu/opentofu/internal/encryption"
+@@ -313,3 +316,182 @@ func TestLockBeforeState(t *testing.T) {
+ 		t.Fatalf("Workspaces = %v, want %v", got, want)
+ 	}
+ }
++
++// Inject an independent write precisely between the state ref fetch and the push.
++func interruptPut(c *RemoteClient, action func()) {
++	auth := c.store.auth
++	calls := 0
++	c.store.auth = func(ctx context.Context) (transport.AuthMethod, error) {
++		calls++
++		if calls == 3 {
++			action()
++		}
++		return auth(ctx)
++	}
++}
++
++func TestPutRetriesUnrelatedStateCommits(t *testing.T) {
++	for _, initial := range []bool{false, true} {
++		name := "empty ref"
++		if initial {
++			name = "existing ref"
++		}
++		t.Run(name, func(t *testing.T) {
++			ctx := t.Context()
++			url := newBareRepo(t)
++			a := testBackend(t, url, nil).newClient("a")
++			b := testBackend(t, url, nil).newClient("b")
++			for _, c := range []*RemoteClient{a, b} {
++				if _, err := c.Lock(ctx, statemgr.NewLockInfo()); err != nil {
++					t.Fatal(err)
++				}
++				if _, err := c.Get(ctx); err != nil {
++					t.Fatal(err)
++				}
++				if initial {
++					if err := c.Put(ctx, []byte("old")); err != nil {
++						t.Fatal(err)
++					}
++				}
++			}
++			interruptPut(a, func() {
++				for _, value := range []string{"b1", "b2"} {
++					if err := b.Put(ctx, []byte(value)); err != nil {
++						t.Fatal(err)
++					}
++				}
++			})
++			if err := a.Put(ctx, []byte("a1")); err != nil {
++				t.Fatalf("unrelated advance: %v", err)
++			}
++			for _, c := range []*RemoteClient{a, b} {
++				want := "a1"
++				if c == b {
++					want = "b2"
++				}
++				fresh := testBackend(t, url, nil).newClient(c.workspace)
++				info, err := fresh.Get(ctx)
++				if err != nil || info == nil || string(info.Data) != want {
++					t.Fatalf("%s read = %v, %v; want %s", c.workspace, info, err, want)
++				}
++				if err := c.Unlock(ctx, c.lockID); err != nil {
++					t.Fatal(err)
++				}
++			}
++		})
++	}
++}
++
++func TestPutDoesNotRetryUnsafeRefChanges(t *testing.T) {
++	for _, scenario := range []string{"lost lock", "changed blob", "changed then restored blob", "ambiguous unchanged tip", "no lock"} {
++		t.Run(scenario, func(t *testing.T) {
++			ctx := t.Context()
++			url := newBareRepo(t)
++			a := testBackend(t, url, nil).newClient("a")
++			b := testBackend(t, url, nil).newClient("b")
++			if _, err := a.Get(ctx); err != nil {
++				t.Fatal(err)
++			}
++			if err := a.Put(ctx, []byte("original")); err != nil {
++				t.Fatal(err)
++			}
++			if scenario != "no lock" {
++				if _, err := a.Lock(ctx, statemgr.NewLockInfo()); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if _, err := b.Get(ctx); err != nil {
++				t.Fatal(err)
++			}
++			auth := a.store.auth
++			calls := 0
++			a.store.auth = func(ctx context.Context) (transport.AuthMethod, error) {
++				calls++
++				trigger := 3
++				if scenario == "no lock" {
++					trigger = 2
++				}
++				if calls == trigger {
++					switch scenario {
++					case "ambiguous unchanged tip":
++						return nil, errors.New("simulated transport failure")
++					case "lost lock":
++						if err := testBackend(t, url, nil).newClient("a").Unlock(ctx, a.lockID); err != nil {
++							t.Fatal(err)
++						}
++						if err := b.Put(ctx, []byte("other")); err != nil {
++							t.Fatal(err)
++						}
++					case "changed blob", "changed then restored blob":
++						other := testBackend(t, url, nil).newClient("a")
++						if _, err := other.Get(ctx); err != nil {
++							t.Fatal(err)
++						}
++						if err := other.Put(ctx, []byte("changed")); err != nil {
++							t.Fatal(err)
++						}
++						if scenario == "changed then restored blob" {
++							if err := other.Put(ctx, []byte("original")); err != nil {
++								t.Fatal(err)
++							}
++						}
++					case "no lock":
++						if err := b.Put(ctx, []byte("other")); err != nil {
++							t.Fatal(err)
++						}
++					}
++				}
++				return auth(ctx)
++			}
++			if err := a.Put(ctx, []byte("should not publish")); err == nil {
++				t.Fatal("unsafe retry succeeded")
++			}
++			fresh := testBackend(t, url, nil).newClient("a")
++			p, err := fresh.Get(ctx)
++			want := "original"
++			if scenario == "changed blob" {
++				want = "changed"
++			}
++			if err != nil || p == nil || string(p.Data) != want {
++				t.Fatalf("state=%v %v, want %s", p, err, want)
++			}
++		})
++	}
++}
++
++func TestPutRetryBudget(t *testing.T) {
++	ctx := t.Context()
++	url := newBareRepo(t)
++	a := testBackend(t, url, nil).newClient("a")
++	b := testBackend(t, url, nil).newClient("b")
++	if _, err := a.Lock(ctx, statemgr.NewLockInfo()); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := a.Get(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := b.Get(ctx); err != nil {
++		t.Fatal(err)
++	}
++	auth := a.store.auth
++	calls, pushes := 0, 0
++	a.store.auth = func(ctx context.Context) (transport.AuthMethod, error) {
++		calls++
++		if calls%3 == 0 {
++			pushes++
++			if err := b.Put(ctx, []byte(fmt.Sprintf("b%d", pushes))); err != nil {
++				t.Fatal(err)
++			}
++		}
++		return auth(ctx)
++	}
++	if err := a.Put(ctx, []byte("a")); err == nil {
++		t.Fatal("unbounded retry succeeded")
++	}
++	if pushes != maxStatePushAttempts {
++		t.Fatalf("attempts=%d, want %d", pushes, maxStatePushAttempts)
++	}
++	if p, err := testBackend(t, url, nil).newClient("a").Get(ctx); err != nil || p != nil {
++		t.Fatalf("aborted write changed state: %v, %v", p, err)
++	}
++}
+diff --git a/internal/backend/remote-state/git/store.go b/internal/backend/remote-state/git/store.go
+index 487baee..0a2cffb 100644
+--- a/internal/backend/remote-state/git/store.go
++++ b/internal/backend/remote-state/git/store.go
+@@ -34,39 +34,14 @@ func newStore(repoURL string, auth func(context.Context) (transport.AuthMethod,
+ }
+ 
+ func (s *store) fetchRef(ctx context.Context, branch string) (plumbing.Hash, bool, error) {
+-	auth, err := s.auth(ctx)
+-	if err != nil {
+-		return plumbing.ZeroHash, false, err
+-	}
+-	local := plumbing.NewRemoteReferenceName("origin", branch)
+-	spec := config.RefSpec("+refs/heads/" + branch + ":" + local.String())
+-	err = s.remote.FetchContext(ctx, &gogit.FetchOptions{
+-		RemoteName: "origin",
+-		RefSpecs:   []config.RefSpec{spec},
+-		Depth:      1,
+-		Auth:       auth,
+-	})
+-	if err != nil && !errors.Is(err, gogit.NoErrAlreadyUpToDate) {
+-		if errors.Is(err, transport.ErrEmptyRemoteRepository) {
+-			return plumbing.ZeroHash, false, nil
+-		}
+-		var noMatch gogit.NoMatchingRefSpecError
+-		if errors.As(err, &noMatch) {
+-			return plumbing.ZeroHash, false, nil
+-		}
+-		return plumbing.ZeroHash, false, err
+-	}
+-	ref, err := s.storage.Reference(local)
+-	if err != nil {
+-		if errors.Is(err, plumbing.ErrReferenceNotFound) {
+-			return plumbing.ZeroHash, false, nil
+-		}
+-		return plumbing.ZeroHash, false, err
+-	}
+-	return ref.Hash(), true, nil
++	return s.fetchRefDepth(ctx, branch, 1)
+ }
+ 
+ func (s *store) fetchFullBranch(ctx context.Context, branch string) (plumbing.Hash, bool, error) {
++	return s.fetchRefDepth(ctx, branch, 0)
++}
++
++func (s *store) fetchRefDepth(ctx context.Context, branch string, depth int) (plumbing.Hash, bool, error) {
+ 	auth, err := s.auth(ctx)
+ 	if err != nil {
+ 		return plumbing.ZeroHash, false, err
+@@ -76,6 +51,7 @@ func (s *store) fetchFullBranch(ctx context.Context, branch string) (plumbing.Ha
+ 	err = s.remote.FetchContext(ctx, &gogit.FetchOptions{
+ 		RemoteName: "origin",
+ 		RefSpecs:   []config.RefSpec{spec},
++		Depth:      depth,
+ 		Auth:       auth,
+ 	})
+ 	if err != nil && !errors.Is(err, gogit.NoErrAlreadyUpToDate) {
+@@ -138,55 +114,24 @@ func (s *store) blobHash(commitHash plumbing.Hash, p string) (plumbing.Hash, boo
+ }
+ 
+ func (s *store) readFile(commitHash plumbing.Hash, p string) ([]byte, bool, error) {
+-	commit, err := object.GetCommit(s.storage, commitHash)
++	hash, found, err := s.blobHash(commitHash, p)
++	if err != nil || !found {
++		return nil, false, err
++	}
++	blob, err := object.GetBlob(s.storage, hash)
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+-	tree, err := object.GetTree(s.storage, commit.TreeHash)
++	r, err := blob.Reader()
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+-	parts := strings.Split(p, "/")
+-	for i, part := range parts {
+-		idx := -1
+-		for j := range tree.Entries {
+-			if tree.Entries[j].Name == part {
+-				idx = j
+-				break
+-			}
+-		}
+-		if idx < 0 {
+-			return nil, false, nil
+-		}
+-		entry := tree.Entries[idx]
+-		if i == len(parts)-1 {
+-			if entry.Mode == filemode.Dir {
+-				return nil, false, nil
+-			}
+-			blob, err := object.GetBlob(s.storage, entry.Hash)
+-			if err != nil {
+-				return nil, false, err
+-			}
+-			r, err := blob.Reader()
+-			if err != nil {
+-				return nil, false, err
+-			}
+-			data, err := io.ReadAll(r)
+-			r.Close()
+-			if err != nil {
+-				return nil, false, err
+-			}
+-			return data, true, nil
+-		}
+-		if entry.Mode != filemode.Dir {
+-			return nil, false, nil
+-		}
+-		tree, err = object.GetTree(s.storage, entry.Hash)
+-		if err != nil {
+-			return nil, false, err
+-		}
++	data, err := io.ReadAll(r)
++	r.Close()
++	if err != nil {
++		return nil, false, err
+ 	}
+-	return nil, false, nil
++	return data, true, nil
+ }
+ 
+ func (s *store) listDirFiles(commitHash plumbing.Hash, dir string) ([]string, error) {

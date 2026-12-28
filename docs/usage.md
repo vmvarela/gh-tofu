@@ -295,10 +295,12 @@ precedence over `GH_TOKEN` for this backend. Keep the workflow's own token
 read-only for the source checkout. Do not save an access token in backend HCL.
 SSH is also supported with a repository-specific write key and verified host keys.
 
-Concurrent operations on different workspaces can take separate locks but
-writes to the same Git state ref can conflict (non-fast-forward push).
-Serialize writes to that ref; use separate repositories for parallel pipelines,
-or distinct refs **and** state prefixes (lock branch names do not include the ref).
+Different workspaces can take separate locks. For writes sharing a Git state ref,
+gh-tofu retries a failed state push only if bounded ancestry proves the workspace
+file never changed and the lock is still held. It never retries the apply or
+force-pushes. Exhausted retries, changed state or unverified history still
+require recovery. Serialize busy branches; use separate repos or distinct refs
+**and** state prefixes (lock branch names do not include the ref).
 See [writer model and recovery](writer-model-and-recovery.md#git).
 
 GitHub's [file size limit](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github)

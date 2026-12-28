@@ -8,3 +8,4 @@ workspace-exists.patch
 git-backend.patch
 git-history.patch
 git-init-assistant.patch
+git-state-retry.patch

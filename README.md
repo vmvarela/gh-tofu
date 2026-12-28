@@ -68,7 +68,7 @@ example above uses GitHub itself.*
 | Setup | Package access, no state repo to create | Create a state repo first |
 | Authentication in CI | `GITHUB_TOKEN` with package write access | Repository-specific write credential |
 | History | Optional retained versions; explicit GHCR cleanup | Git commits; retained until history is rewritten |
-| Concurrency | Serialize writers per state | Serialize writes sharing a state branch |
+| Concurrency | Serialize writers per state | Bounded retries on unrelated changes; serialize busy branches |
 
 Both backends support state locking, workspaces and read-only history. Both work
 with compatible non-GitHub servers too. [Limits and recovery](docs/writer-model-and-recovery.md).
@@ -127,7 +127,7 @@ See the complete [GHCR workflow](docs/writer-model-and-recovery.md#github-action
 - Use [OpenTofu state encryption](https://opentofu.org/docs/language/state/encryption/)
   when appropriate and retain a secure backup of the key.
 - Use one active writer per state. ORAS locks are cooperative, not strict
-  distributed fencing. Git writes to the same branch can conflict.
+  distributed fencing. Git retries proven unrelated branch advances, but writes can still conflict.
 - Deletion is not a purge of historical data. Review the
   [writer model and recovery](docs/writer-model-and-recovery.md) before production use.
 

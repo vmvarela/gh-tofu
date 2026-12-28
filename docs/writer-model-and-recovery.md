@@ -4,8 +4,8 @@ At gh-tofu v1.13.14 (`oras` on oras-state v0.7.1), use
 **at most one active writer per workspace state** (`apply`, `state push/mv/rm`,
 workspace delete publish state). `plan` locks by default (do not use `-lock=false`
 as a general workaround); `state pull` and `history *` are read-only and do not lock.
-Different workspaces have independent locks, but Git writers sharing a state ref
-can still conflict: serialize them. Never use different workspaces to manage the
+Different workspaces have independent locks. Git retries proven unrelated state-ref
+advances, but shared refs can still conflict; serialize busy branches. Never use different workspaces to manage the
 same resources independently. Commands below use `gh-tofu` (or `gh tofu`).
 
 |                | `oras`                                          | `git`                                              |
@@ -186,7 +186,13 @@ workspace). No TTL. Never force-unlock under a live holder: the lock ref and sta
 separate. A writer may have checked its lock just before it is lost. The blob
 comparison and non-fast-forward rejection reduce stale writes, but cannot fence
 a live process atomically. Different workspaces share a state ref and may race
-on the push even if each holds its lock; serialize writes to that ref. If using
+on the push even if each holds its lock. A state write can make up to eight
+push attempts, rebuilding on the latest ref only when the bounded linear
+history proves its workspace blob is unchanged and the writer still owns its
+lock. No repeat apply, force push or delete retry. Missing ancestry, a changed
+blob (even if restored), a lost lock or exhausted attempts fail closed.
+An exact byte match after a failed push still confirms the intended state.
+Serialize busy refs to avoid unnecessary contention. If using
 separate state refs in the same repository, also use distinct state prefixes
 because the lock branch names do not include the state ref.
 
